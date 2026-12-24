@@ -37,8 +37,6 @@ from .vocabulary import (
     MIN_TERMS,
     MISSING_FIELDS,
     MORE_RE,
-    ONE_PERSON_RE,
-    PRONOUN_RE,
 )
 
 logger = logging.getLogger(__name__)
@@ -131,8 +129,8 @@ class QueryParams:
     unknown_name: str | None = None  # parece nome de pessoa, mas não está na folha
     suggestions: list[str] = field(default_factory=list)  # IDs parecidos com unknown_name
     first_person: bool = False  # "quanto recebi", sem dizer quem pergunta
-    pronoun: bool = False  # "quanto ele recebeu": alguém citado antes
-    one_person: bool = False  # o pronome é de uma pessoa só
+    pronoun: str | None = None  # "ele", "dela", "eles": alguém citado antes
+    cited: list[str] = field(default_factory=list)  # ID, se a resposta foi sobre uma pessoa só
     competencies: list[str] = field(default_factory=list)  # "2025-05"; vazia = todas
     year_inferred: bool = False  # mês citado sem ano ("em junho")
     period_error: str | None = None
@@ -147,6 +145,10 @@ class QueryParams:
         """True se a pergunta diz de quem fala, mesmo que seja alguém desconhecido."""
         return bool(self.employees or self.candidates or self.unknown_name)
 
+    def means_one(self) -> bool:
+        """True para "ele" ou "dela". "Eles" pode ser todo mundo."""
+        return self.pronoun is not None and not self.pronoun.endswith("s")
+
     def has_signal(self) -> bool:
         """True se a pergunta traz algo da folha. Um nome desconhecido, sozinho, não conta."""
         return bool(
@@ -160,11 +162,26 @@ class QueryParams:
             or self.aggregate
         )
 
+    def _subject_after(self, prev: QueryParams) -> QueryParams:
+        """De quem fala uma pergunta de seguimento."""
+        if self.has_subject():
+            return self
+        if self.first_person and not prev.first_person:
+            return self  # "E quanto eu recebi?", depois da Ana, não é sobre a Ana
+        if self.pronoun and not self.means_one() and len(prev.employees) == 1:
+            return self  # "eles", depois de falar só da Ana, são todos
+        if self.means_one() and not prev.has_subject() and prev.cited:
+            return QueryParams(employees=prev.cited)  # "Quem recebeu mais?", "E o bônus dela?"
+        return prev
+
     def follow_up_of(self, prev: QueryParams) -> QueryParams:
         """Completa uma pergunta de seguimento ("E em junho?") com o turno anterior.
 
         O que a nova pergunta diz explicitamente prevalece; o resto vem de ``prev``.
         """
+        # "E o total dela?", depois da folha de maio, é o da folha.
+        about_someone = prev.has_subject() or prev.first_person or prev.pronoun or prev.cited
+        about_payroll = self.pronoun in ("dele", "dela") and not about_someone
         one_month = len(self.competencies) == 1
         competencies = list(self.competencies)
         if competencies and self.year_inferred and prev.competencies:
@@ -175,15 +192,13 @@ class QueryParams:
             repeats_month = self.aggregate and len(prev.competencies) == 1
             competencies = [] if repeats_month else list(prev.competencies)
 
-        subject = self if self.has_subject() else prev
-        # "E quanto eu recebi?" depois de "Quanto a Ana recebeu?" não é sobre a Ana.
-        if self.first_person and not prev.first_person and not self.has_subject():
-            subject = self
+        subject = self._subject_after(prev)
         same_subject = subject is prev or not prev.has_subject()
         # "E em junho?" depois de "qual o maior bônus?" quer o valor de junho, mas depois
         # de "quem recebeu mais em maio?" quer o ranking de junho.
         inherit = not one_month or prev.ranking
-        if prev.ranking and len(self.employees) == 1:
+        chosen = subject is not prev and len(subject.employees) == 1
+        if chosen and (prev.ranking or not self.has_subject()):
             inherit = False
         source = self if self.extreme or not inherit else prev
         return QueryParams(
@@ -192,8 +207,7 @@ class QueryParams:
             unknown_name=subject.unknown_name,
             suggestions=list(subject.suggestions),
             first_person=self.first_person or (prev.first_person and same_subject),
-            pronoun=self.pronoun,
-            one_person=self.one_person,
+            pronoun=None if about_payroll else self.pronoun or prev.pronoun,
             competencies=competencies,
             period_error=self.period_error,
             metrics=list(self.metrics or prev.metrics),
@@ -312,13 +326,11 @@ class PayrollRAG:
             unknown_name=found.unknown,
             suggestions=found.suggestions,
             first_person=bool(FIRST_PERSON_RE.search(q)),
-            pronoun=bool(PRONOUN_RE.search(q)),
-            one_person=bool(ONE_PERSON_RE.search(q)),
+            pronoun=found.pronoun,
             metrics=self._detect_metrics(q),
             aggregate=contains_any(q, AGGREGATE_TERMS),
         )
-        # "Sou a Ana Souza", ou só o nome: é quem está perguntando.
-        if params.employees and (INTRODUCTION_RE.search(q) or not re.search(r"\w", q)):
+        if params.employees and INTRODUCTION_RE.search(q):
             params.first_person = True
         try:
             period = parse_period(q, self.competencies)
@@ -359,7 +371,12 @@ class PayrollRAG:
             params = self.parse(query)
             if context:
                 params = params.follow_up_of(QueryParams(**context))
+            elif params == QueryParams(employees=params.employees):
+                # Uma conversa que começa só com um nome: é quem está perguntando.
+                params.first_person = bool(params.employees)
             result = self._respond(params)
+            cited: list[str] = result["evidence"]["employee_ids"] if result["evidence"] else []
+            params.cited = cited if len(cited) == 1 else []
             result["params"] = asdict(params)
             return result
         except Exception:
@@ -411,7 +428,8 @@ class PayrollRAG:
                 "benefícios (VT/VR), outros proventos, INSS, IRRF, outros descontos, líquido e "
                 "data de pagamento."
             )
-        if (p.first_person or (p.one_person and not p.extreme)) and not p.employees:
+        about_one = p.first_person or (p.means_one() and not p.extreme)
+        if about_one and not p.employees:
             # Sem isto, "quanto recebi em maio?" mostrava o salário de todo mundo.
             return 'De qual funcionário? Responda com o nome ou o ID, por exemplo "Ana Souza".'
         return None

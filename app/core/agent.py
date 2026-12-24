@@ -135,7 +135,7 @@ class PayrollAgent:
         self.web_search = WebSearch()
         self.memory = ConversationMemory(max_sessions=env_int("MAX_SESSIONS", 1000))
 
-    def _continues(self, message: str, params: QueryParams) -> bool:
+    def _continues(self, message: str, params: QueryParams, previous: dict[str, Any]) -> bool:
         """A mensagem completa a consulta anterior ("Em junho?", "E o INSS?", "Bruno?")?
 
         Contar palavras não serve: "Folha de junho/2025" é curta e é uma pergunta
@@ -143,8 +143,11 @@ class PayrollAgent:
         """
         if self.rag.is_fragment(message):
             return params.has_signal() or params.has_subject() or params.first_person
-        if params.pronoun and not params.has_subject():
-            return params.has_signal()  # "Quanto ele recebeu em junho?"
+        if params.pronoun:
+            # "Quanto ele recebeu?" continua. "Quanto eles receberam em junho?", depois de uma
+            # pergunta sobre a Ana, é outra pergunta.
+            same_people = params.means_one() or len(previous["employees"]) > 1
+            return same_people or not params.competencies
         # Fora de um fragmento, só um nome desconhecido não basta: "Então valeu, Claude!".
         return params.has_signal() and bool(_FOLLOW_UP_START.match(normalize(message)))
 
@@ -157,12 +160,12 @@ class PayrollAgent:
         off_topic = contains_any(message, _CALENDAR_TERMS)
         return not (off_topic or self.rag.staff.unusual_words(message))
 
-    def _route(self, message: str, has_payroll_context: bool = False) -> tuple[str, bool]:
-        """Ferramenta que atende a mensagem e se ela continua a consulta anterior."""
+    def _route(self, message: str, previous: dict[str, Any] | None = None) -> tuple[str, bool]:
+        """Ferramenta que atende a mensagem e se ela continua a consulta ``previous``."""
         params = self.rag.parse(message)
         web = contains_any(message, _WEB_TERMS + _SEARCH_TERMS)
 
-        if has_payroll_context and not web and self._continues(message, params):
+        if previous and not web and self._continues(message, params, previous):
             return "rag", True
         if params.employees or params.candidates:
             return "rag", False
@@ -212,7 +215,7 @@ class PayrollAgent:
         if last_tool not in ("rag", "general", "guardrail"):
             previous = None
 
-        kind, follow_up = self._route(message, previous is not None)
+        kind, follow_up = self._route(message, previous)
         if kind == "general":
             return await self._handle_general(message, session_id)
         if kind == "rag" and asks_to_change_data(message):

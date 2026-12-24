@@ -55,9 +55,10 @@ _ALONE = _compile(
     rf"Dt*{_WHO}mp",  # "me fala do carlos em maio"
     rf"ua?t*{_WHO}(?=$|[,:]|[mdDf]*p)",  # "informações sobre carlos"
     rf"[grv][fdD]*[af]t*{_WHO}{_END}",  # "pago para carlos", "quanto teve o carlos"
+    rf"G[dD]+t*{_WHO}{_END}",  # "descontaram de carlos"
     rf"r{_WHO}{_END}",  # "quanto recebeu carlos"
     rf"(?<!^q){_WHO}[rv]",  # "carlos recebeu"
-    rf"{_WHO}[,:][waq]{{0,2}}r",  # "o carlos, quanto recebeu"
+    rf"{_WHO}[,:][waqP]{{0,2}}r",  # "o carlos, quanto recebeu"
     rf"^e[aD]+t*{_WHO}$",  # "e o carlos?"
 )
 _SHORT = _compile(
@@ -66,6 +67,16 @@ _SHORT = _compile(
     r"^(X(?:[dD]?[Xs])*)np",  # "carlos inss maio/2025"
     rf"n[at]*{_WHO}[,:]?[mdDf]*p",  # "holerite carlos maio/2025"
     rf"p:?[at]*{_WHO}$",  # "líquido maio/2025 carlos"
+)
+
+# Um pronome no lugar de uma pessoa é alguém citado antes. Se outra verba vier primeiro, "dele"
+# pode ser ela: "o INSS de maio e o valor dele em junho", "a folha de maio e o total dela".
+_HE = r"(P|h[ts])"
+_PRONOUNS = _compile(
+    rf"{_HE}(?:r|vR)",  # "quanto ele recebeu", "ela vai receber"
+    rf"^[^n]*{_HE}vw?[ad]?n",  # "ela teve bônus"
+    rf"(?:r|[gv][af]+){_HE}",  # "quanto pagaram para ela"
+    r"(?:G|^[^n]*nw?(?:[dD]?nw?|[dD]?p)*)(O|H[ts])",  # "descontaram dele", "o bônus dele"
 )
 
 # Grafias diferentes do mesmo nome: Souza/Sousa, Luiz/Luís, Thiago/Tiago, Anna/Ana.
@@ -194,6 +205,7 @@ class Mentions:
     candidates: list[str] = field(default_factory=list)  # IDs de um nome ambíguo
     unknown: str | None = None  # parece um nome, mas não é de ninguém da folha
     suggestions: list[str] = field(default_factory=list)  # IDs parecidos com ``unknown``
+    pronoun: str | None = None  # sem nomes, "ele", "dela" ou "eles": alguém citado antes
     rest: str = ""  # a pergunta sem os nomes
 
 
@@ -246,6 +258,8 @@ class EmployeeDirectory:
         # "Ana (E003)": o ID resolve o nome ambíguo.
         if set(found.candidates) & set(found.employees):
             found.candidates = []
+        if not (found.employees or found.candidates or found.unknown):
+            found.pronoun = self._pronoun(tokens)
         return found
 
     def unusual_words(self, query: str) -> list[str]:
@@ -291,10 +305,10 @@ class EmployeeDirectory:
 
         self._mark_outsiders(tokens)
 
-    def _mark_outsiders(self, tokens: list[_Token]) -> None:
-        """Marca quem não está na folha pelo papel das palavras em volta (ver ``_WHO``)."""
+    def _roles(self, tokens: list[_Token]) -> tuple[str, list[_Token]]:
+        """O papel de cada palavra, uma letra por papel, e a palavra de cada letra."""
         roles = ""
-        owners: list[_Token] = []  # a palavra de cada letra de ``roles``
+        owners: list[_Token] = []
         for token in tokens:
             role = token.role
             if token.ids:
@@ -303,7 +317,18 @@ class EmployeeDirectory:
                 role += ":" if ":" in mark else ","
             roles += role
             owners += [token] * len(role)
+        return roles, owners
 
+    def _pronoun(self, tokens: list[_Token]) -> str | None:
+        roles, owners = self._roles(tokens)
+        for pattern in _PRONOUNS:
+            if found := pattern.search(roles):
+                return owners[found.start(1)].key
+        return None
+
+    def _mark_outsiders(self, tokens: list[_Token]) -> None:
+        """Marca quem não está na folha pelo papel das palavras em volta (ver ``_WHO``)."""
+        roles, owners = self._roles(tokens)
         if any(token.is_name for token in tokens):
             patterns = _BESIDE_STAFF
         else:

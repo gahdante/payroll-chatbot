@@ -12,11 +12,13 @@ livremente por meio de um LLM.
   opcional e uma base local de legislação trabalhista.
 - **Conversa**: OpenAI ou qualquer API compatível (Groq, Ollama...). É opcional: sem LLM, a folha
   e a web continuam funcionando.
-- **Memória curta**: "Quanto a Ana recebeu em maio/2025?" → "E em junho?" → "E o Bruno?".
+- **Memória curta**: "Quanto a Ana recebeu em maio/2025?" → "E em junho?" → "E o Bruno?" → "Qual
+  foi o INSS dele?".
 
 ## Como rodar
 
-Requer Python 3.11 ou superior. O frontend requer também Node.js 18 ou superior.
+Requer Python 3.11 ou superior: o 3.10 [saiu de suporte](https://peps.python.org/pep-0619/) em
+outubro de 2026 e o pandas 3 não o aceita. O frontend requer também Node.js 18 ou superior.
 
 ```bash
 git clone https://github.com/gahdante/payroll-chatbot.git

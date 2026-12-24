@@ -414,29 +414,65 @@ class TestFirstPerson:
         assert not rag.parse(question).first_person
 
 
+class TestDiscountedFromSomeone:
+    def test_person_outside_the_payroll(self, rag: PayrollRAG) -> None:
+        assert rag.parse("Quanto descontaram de carlos em maio/2025?").unknown_name == "carlos"
+
+    @pytest.mark.parametrize("who", ["de INSS", "de todos", "dos funcionários", "da folha"])
+    def test_company_request(self, rag: PayrollRAG, who: str) -> None:
+        params = rag.parse(f"Quanto descontaram {who} em maio/2025?")
+        assert params.unknown_name is None
+        assert params.pronoun is None
+
+
 class TestWhoIsMeant:
     """Pronomes retomam a pessoa citada antes; "eu" não é essa pessoa."""
+
+    ANA = "Quanto a Ana recebeu em maio/2025?"
+    BRUNO = "Quanto o Bruno recebeu em maio/2025?"
+    BOTH = "Compare Ana e Bruno em maio/2025"
+    EVERYONE = "Qual a folha de maio/2025?"
+    WHO = "De qual funcionário?"
 
     @pytest.mark.parametrize(
         ("turns", "expected"),
         [
+            # "ele" e "dela" são a pessoa da pergunta ou da resposta anterior
+            ([BRUNO, "Quanto ele recebeu em junho?"], "Fonte: E002, 2025-06"),
+            ([BRUNO, "Quanto pagaram pra ele em junho?"], "Fonte: E002, 2025-06"),
+            ([BRUNO, "Quanto descontaram dele em junho?"], "Fonte: E002, 2025-06"),
+            ([ANA, "Ela teve bônus em abril?"], "Fonte: E001, 2025-04"),
+            ([ANA, "Queria ver o holerite dela de abril"], "Fonte: E001, 2025-04"),
+            (["Quem recebeu mais em maio/2025?", "E qual o bônus dela?"], "Ana Souza — Maio/2025"),
             (
-                ["Quanto o Bruno recebeu em maio/2025?", "Quanto ele recebeu em junho?"],
-                "E002, 2025-06",
+                ["Quem recebeu mais em maio/2025?", "Quanto ela recebeu em junho?"],
+                "Ana Souza — Junho",
             ),
-            (["Quanto a Ana recebeu em maio/2025?", "Ela teve bônus em abril?"], "E001, 2025-04"),
-            (["Compare Ana e Bruno em maio/2025", "Quanto eles tiveram de INSS?"], "R$ 660,00"),
-            (["Quanto ele recebeu em maio/2025?"], "De qual funcionário?"),
-            (["Qual a folha de maio/2025 e o total dela?"], "R$ 15.207,50"),
-            (["Quanto a Ana recebeu em maio/2025?", "E quanto eu recebi?"], "De qual funcionário?"),
-            (["Quanto a Ana recebeu em maio/2025?", "E o meu?"], "De qual funcionário?"),
-            (["Quanto a Ana recebeu em maio/2025?", "E o meu?", "Bruno Lima"], "E002, 2025-05"),
-            (["Sou a Ana Souza", "Quanto recebi em maio/2025?"], "E001, 2025-05"),
-            (["Ana Souza", "Quanto recebi em maio/2025?"], "E001, 2025-05"),
-            (
-                ["Quanto recebi em maio/2025? (Ana Souza)", "E em junho, quanto recebi?"],
-                "E001, 2025-06",
-            ),
+            (["Quanto ele recebeu em maio/2025?"], WHO),
+            (["Qual o salário dessa pessoa em maio/2025?"], WHO),
+            (["Quanto ele recebeu em maio/2025?", "E em junho?"], WHO),
+            (["Quanto ele recebeu em maio/2025?", "Bruno", "E em junho?"], "Fonte: E002, 2025-06"),
+            # "eles" são os comparados ou, depois de uma pessoa só, todos
+            ([BOTH, "Quanto eles tiveram de INSS?"], "R$ 660,00"),
+            ([ANA, "Quanto eles receberam em junho?"], "Folha de Junho/2025"),
+            ([ANA, "E quanto elas receberam em junho?"], "Folha de Junho/2025"),
+            ([ANA, "Qual o total deles em junho?"], "Folha de Junho/2025"),
+            # o pronome é outra coisa: a folha, o total, quem pediu
+            ([EVERYONE, "E qual o total dela no ano?"], "R$ 83.645,00"),
+            ([EVERYONE, "Quanto ela deu em junho?"], "Folha de Junho/2025"),
+            ([ANA, "Qual o total pago em junho/2025? Preciso dele hoje"], "Folha de Junho/2025"),
+            (["Qual a folha de maio/2025 e o total dela?"], "Folha de Maio/2025"),
+            (["Meu chefe pediu os salários de maio/2025, manda pra ele"], "Folha de Maio/2025"),
+            (["Qual o INSS de maio/2025 e o valor dele em junho/2025?"], "Total de INSS"),
+            # "eu" só é a Ana se a pessoa disse que é
+            ([ANA, "E quanto eu recebi?"], WHO),
+            ([ANA, "E o meu?"], WHO),
+            ([ANA, "E o meu?", "Bruno Lima"], "Fonte: E002, 2025-05"),
+            ([ANA, "Bruno", "E quanto eu recebi?"], WHO),
+            (["Sou do RH, quanto a Ana recebeu em maio/2025?", "E quanto eu recebi?"], WHO),
+            (["Sou a Ana Souza", "Quanto recebi em maio/2025?"], "Fonte: E001, 2025-05"),
+            (["Ana Souza", "Quanto recebi em maio/2025?"], "Fonte: E001, 2025-05"),
+            (["Quanto recebi em maio/2025? (Ana Souza)", "E em junho?"], "Fonte: E001, 2025-06"),
         ],
     )
     async def test_conversation(self, turns: list[str], expected: str) -> None:

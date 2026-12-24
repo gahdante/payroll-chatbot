@@ -47,14 +47,9 @@ FIRST_PERSON_RE = re.compile(
     r"|\b(?:meu|minha)s?\W*$"  # "e o meu?"
 )
 
-# "Sou a Ana Souza": as perguntas seguintes sobre "o meu salário" são dela.
-INTRODUCTION_RE = re.compile(r"\b(?:sou|me\s+chamo|meu\s+nome)\b")
-
-# "Quanto ele recebeu?" fala de quem foi citado antes. Em "a folha de maio e o total dela", não.
-PRONOUN_RE = re.compile(r"\b(?:d?el[ea]s?|(?:d?ess[ea])\s+(?:pessoa|funcionari[oa]))\b")
-ONE_PERSON_RE = re.compile(
-    r"^(?!.*\b(?:folha|empresa)\b).*\b(?:d?el[ea]|(?:d?ess[ea])\s+(?:pessoa|funcionari[oa]))\b"
-)
+# "Sou a Ana Souza": as próximas perguntas sobre "o meu salário" são dela. Procurado no texto já sem
+# os nomes, que deixam espaços no lugar.
+INTRODUCTION_RE = re.compile(r"\b(?:sou|me\s+chamo|(?:meu\s+nome|aqui)\s+e)(?:\s+[ao])?\s{3,}")
 
 # Em ordem de prioridade: a primeira métrica citada na lista é a principal.
 METRIC_TERMS: list[tuple[str, tuple[str, ...]]] = [
@@ -197,6 +192,8 @@ ROLES: dict[str, frozenset[str]] = {
         "pago", "pagaram", "pagamos", "entrou", "sobrou", "caiu", "depositado", "depositaram",
         "transferido", "repassado", "recebido", "ganho", "custou", "custa",
     }),
+    # descontar: "descontaram de X"
+    "G": frozenset({"descontou", "descontaram", "descontado"}),
     # pedido: "compare X"
     "k": frozenset({
         "compare", "comparar", "compara", "mostre", "mostra", "mostrar", "veja", "ver", "traga",
@@ -222,6 +219,12 @@ ROLES: dict[str, frozenset[str]] = {
     "u": frozenset({"sobre"}),
     "b": frozenset({"foi", "era", "esta", "estava", "deu", "sera", "seria"}),
     "q": frozenset({"que", "qual", "quais", "quantos", "quantas"}),
+    # alguém citado antes: "ele recebeu", "o bônus dela", "essa pessoa", "desse funcionário"
+    "P": frozenset({"ele", "ela", "eles", "elas"}),
+    "O": frozenset({"dele", "dela", "deles", "delas"}),
+    "h": frozenset({"esse", "essa", "aquele", "aquela"}),
+    "H": frozenset({"desse", "dessa", "daquele", "daquela"}),
+    "R": frozenset({"receber", "ganhar"}),
     "Q": frozenset({"quando", "onde", "como", "quem"}),
 }  # fmt: skip
 ROLE_OF = {word: role for role, words in ROLES.items() for word in words}

@@ -10,7 +10,7 @@ target-version = "py311"
 extend-immutable-calls = ["fastapi.Depends"]
 
 [tool.basedpyright]
-include = ["app", "tests", "run.py"]
+include = ["app", "tests", "scripts", "run.py"]
 venvPath = "."
 venv = "venv"
 pythonVersion = "3.11"
@@ -24,7 +24,7 @@ reportImplicitStringConcatenation = false  # "texto " "longo" em várias linhas
 reportUnannotatedClassAttribute = false    # exige anotar cada self.x = ...
 reportCallInDefaultInitializer = false     # Depends(...) do FastAPI
 
-# Os testes podem exercitar funções internas (_extract_*, _route...).
+# Os testes podem exercitar funções internas (_route, _detect_metrics...).
 [[tool.basedpyright.executionEnvironments]]
 root = "tests"
 extraPaths = ["."]

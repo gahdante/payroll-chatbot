@@ -1,0 +1,6 @@
+# Só entra o que a API usa. O .env fica de fora: chave não vai para dentro da imagem.
+*
+!requirements.txt
+!app
+!data
+**/__pycache__

@@ -5,26 +5,31 @@ import {
   User,
   Trash2,
   Database,
+  Download,
   Globe,
   MessageCircle,
   Menu,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import axios from 'axios';
 import { getErrorMessage, MAX_MESSAGE_LENGTH } from './apiErrors';
+import { loadConversation, saveConversation } from './conversation';
+import { downloadEvidence, evidenceSummary } from './evidence';
 
 const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:8000';
 const REQUEST_TIMEOUT_MS = 20000;
-const SESSION_STORAGE_KEY = 'pc_session_id';
 // O contador de caracteres só aparece perto do limite.
 const COUNTER_THRESHOLD = Math.floor(MAX_MESSAGE_LENGTH * 0.8);
+// Com mais registros que isso, a lista de evidências começa fechada.
+const OPEN_EVIDENCE_LIMIT = 3;
 
-const readStoredSession = () => {
-  try {
-    return localStorage.getItem(SESSION_STORAGE_KEY);
-  } catch {
-    return null;
-  }
+const TOOLS = {
+  rag: { label: 'FOLHA', Icon: Database, color: 'bg-blue-100 text-blue-800' },
+  web: { label: 'WEB', Icon: Globe, color: 'bg-green-100 text-green-800' },
+  guardrail: { label: 'PROTEÇÃO', Icon: ShieldCheck, color: 'bg-amber-100 text-amber-800' },
+  general: { label: 'CONVERSA', Icon: MessageCircle, color: 'bg-gray-200 text-gray-800' },
+  error: { label: 'ERRO', Icon: MessageCircle, color: 'bg-red-100 text-red-800' },
 };
 
 const formatBRL = (value) =>
@@ -48,11 +53,12 @@ const EXAMPLES = [
 ];
 
 function App() {
-  const [messages, setMessages] = useState([]);
+  const [saved] = useState(loadConversation);
+  const [messages, setMessages] = useState(saved.messages);
   const [inputMessage, setInputMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [apiStatus, setApiStatus] = useState('checking');
-  const [sessionId, setSessionId] = useState(readStoredSession);
+  const [sessionId, setSessionId] = useState(saved.sessionId);
   // Só tem efeito em telas pequenas; a partir de "md" a barra lateral fica sempre visível.
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const messagesEndRef = useRef(null);
@@ -69,13 +75,8 @@ function App() {
   }, [messages]);
 
   useEffect(() => {
-    try {
-      if (sessionId) localStorage.setItem(SESSION_STORAGE_KEY, sessionId);
-      else localStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {
-      /* localStorage indisponível: segue sem persistir */
-    }
-  }, [sessionId]);
+    saveConversation({ sessionId, messages });
+  }, [sessionId, messages]);
 
   useEffect(() => {
     if (!isSidebarOpen) return undefined;
@@ -127,6 +128,7 @@ function App() {
         {
           id: nextId(),
           type: 'assistant',
+          question: text,
           content: data.response,
           evidence: data.evidence,
           tool_used: data.tool_used,
@@ -159,6 +161,11 @@ function App() {
   };
 
   const clearChat = () => {
+    if (sessionId) {
+      // Apaga também a cópia do servidor. Se falhar, ela expira sozinha.
+      const url = `${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}`;
+      axios.delete(url, { timeout: 5000 }).catch(() => {});
+    }
     setMessages([]);
     setSessionId(null);
   };
@@ -169,62 +176,62 @@ function App() {
     inputRef.current?.focus();
   };
 
-  const getToolIcon = (tool) => {
-    switch (tool) {
-      case 'rag':
-        return <Database className="w-4 h-4" />;
-      case 'web':
-        return <Globe className="w-4 h-4" />;
-      default:
-        return <MessageCircle className="w-4 h-4" />;
-    }
+  const renderToolBadge = (tool) => {
+    const { label, Icon, color } = TOOLS[tool] || TOOLS.general;
+    return (
+      <div className={`inline-flex items-center space-x-1 px-2 py-1 rounded-full text-xs ${color}`}>
+        <Icon className="w-4 h-4" />
+        <span>{label}</span>
+      </div>
+    );
   };
 
-  const getToolColor = (tool) => {
-    switch (tool) {
-      case 'rag':
-        return 'bg-blue-100 text-blue-800';
-      case 'web':
-        return 'bg-green-100 text-green-800';
-      default:
-        return 'bg-gray-100 text-gray-800';
-    }
-  };
-
-  const renderEvidence = (evidence) => {
-    const sources = evidence?.sources;
+  const renderEvidence = (message) => {
+    const sources = message.evidence?.sources;
     if (!sources || sources.length === 0) return null;
     return (
-      <div className="mt-3 space-y-2">
-        <div className="text-xs font-medium opacity-75 mb-2">📊 Evidências</div>
-        {sources.map((source, index) => (
-          <div key={index} className="evidence-card p-3 rounded-lg text-xs">
-            {source.employee_id ? (
-              <>
-                <div className="font-medium text-gray-900">
-                  {source.employee_id} — {source.name}
-                </div>
-                <div className="text-gray-600 mt-1">
-                  Competência {source.competency} · líquido {formatBRL(source.net_pay)} · pago em{' '}
-                  {formatDatePt(source.payment_date)}
-                </div>
-              </>
-            ) : (
-              <>
-                <a
-                  href={source.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="font-medium text-blue-700 underline break-words"
-                >
-                  {source.title || source.url}
-                </a>
-                {source.snippet && <div className="text-gray-600 mt-1">{source.snippet}</div>}
-              </>
-            )}
-          </div>
-        ))}
-      </div>
+      <details className="mt-3" open={sources.length <= OPEN_EVIDENCE_LIMIT}>
+        <summary className="cursor-pointer text-xs font-medium opacity-75">
+          📊 Evidências ({evidenceSummary(message.evidence)})
+        </summary>
+        <div className="mt-2 space-y-2 max-h-80 overflow-y-auto">
+          {sources.map((source, index) => (
+            <div key={index} className="evidence-card p-3 rounded-lg text-xs">
+              {source.employee_id ? (
+                <>
+                  <div className="font-medium text-gray-900">
+                    {source.employee_id} — {source.name}
+                  </div>
+                  <div className="text-gray-600 mt-1">
+                    Competência {source.competency} · líquido {formatBRL(source.net_pay)} · pago em{' '}
+                    {formatDatePt(source.payment_date)}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <a
+                    href={source.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-medium text-blue-700 underline break-words"
+                  >
+                    {source.title || source.url}
+                  </a>
+                  {source.snippet && <div className="text-gray-600 mt-1">{source.snippet}</div>}
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={() => downloadEvidence(message)}
+          className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline"
+        >
+          <Download className="w-4 h-4" />
+          Baixar JSON
+        </button>
+      </details>
     );
   };
 
@@ -277,7 +284,8 @@ function App() {
               <button
                 type="button"
                 onClick={clearChat}
-                className="p-2 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                disabled={isLoading}
+                className="p-2 text-gray-500 hover:text-red-600 hover:bg-red-50 disabled:opacity-50 rounded-lg transition-colors"
                 title="Nova conversa"
                 aria-label="Nova conversa"
               >
@@ -395,21 +403,12 @@ function App() {
                     )}
                     <div className="flex-1 min-w-0">
                       <div className="whitespace-pre-wrap">{message.content}</div>
-                      {renderEvidence(message.evidence)}
+                      {renderEvidence(message)}
                       <div className="flex items-center justify-between gap-2 mt-2">
                         <div className="text-xs opacity-75">
-                          {message.timestamp.toLocaleTimeString()}
+                          {message.timestamp.toLocaleTimeString('pt-BR')}
                         </div>
-                        {message.tool_used && (
-                          <div
-                            className={`inline-flex items-center space-x-1 px-2 py-1 rounded-full text-xs ${getToolColor(
-                              message.tool_used
-                            )}`}
-                          >
-                            {getToolIcon(message.tool_used)}
-                            <span>{message.tool_used.toUpperCase()}</span>
-                          </div>
-                        )}
+                        {message.tool_used && renderToolBadge(message.tool_used)}
                       </div>
                     </div>
                   </div>

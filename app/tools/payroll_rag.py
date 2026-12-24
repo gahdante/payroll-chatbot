@@ -27,8 +27,10 @@ from .employees import EmployeeDirectory
 from .periods import PeriodError, compact_months, in_period, join_pt, parse_period, period_label
 from .vocabulary import (
     AGGREGATE_TERMS,
+    BY_MONTH_RE,
     FIRST_PERSON_RE,
     FRAGMENT_WORDS,
+    INTRODUCTION_RE,
     LESS_RE,
     MAX_TERMS,
     METRIC_TERMS,
@@ -127,6 +129,8 @@ class QueryParams:
     unknown_name: str | None = None  # parece nome de pessoa, mas não está na folha
     suggestions: list[str] = field(default_factory=list)  # IDs parecidos com unknown_name
     first_person: bool = False  # "quanto recebi", sem dizer quem pergunta
+    pronoun: str | None = None  # "ele", "dela", "eles": alguém citado antes
+    cited: list[str] = field(default_factory=list)  # ID, se a resposta foi sobre uma pessoa só
     competencies: list[str] = field(default_factory=list)  # "2025-05"; vazia = todas
     year_inferred: bool = False  # mês citado sem ano ("em junho")
     period_error: str | None = None
@@ -134,11 +138,16 @@ class QueryParams:
     missing_field: str | None = None  # verba que esta folha não registra
     extreme: str | None = None  # "max" | "min"
     ranking: bool = False  # "quem recebeu mais": compara pessoas, não meses
+    by_month: bool = False  # "qual mês teve a maior folha": compara o total dos meses
     aggregate: bool = False  # pediu total ou média
 
     def has_subject(self) -> bool:
         """True se a pergunta diz de quem fala, mesmo que seja alguém desconhecido."""
         return bool(self.employees or self.candidates or self.unknown_name)
+
+    def means_one(self) -> bool:
+        """True para "ele" ou "dela". "Eles" pode ser todo mundo."""
+        return self.pronoun is not None and not self.pronoun.endswith("s")
 
     def has_signal(self) -> bool:
         """True se a pergunta traz algo da folha. Um nome desconhecido, sozinho, não conta."""
@@ -153,11 +162,26 @@ class QueryParams:
             or self.aggregate
         )
 
+    def _subject_after(self, prev: QueryParams) -> QueryParams:
+        """De quem fala uma pergunta de seguimento."""
+        if self.has_subject():
+            return self
+        if self.first_person and not prev.first_person:
+            return self  # "E quanto eu recebi?", depois da Ana, não é sobre a Ana
+        if self.pronoun and not self.means_one() and len(prev.employees) == 1:
+            return self  # "eles", depois de falar só da Ana, são todos
+        if self.means_one() and not prev.has_subject() and prev.cited:
+            return QueryParams(employees=prev.cited)  # "Quem recebeu mais?", "E o bônus dela?"
+        return prev
+
     def follow_up_of(self, prev: QueryParams) -> QueryParams:
         """Completa uma pergunta de seguimento ("E em junho?") com o turno anterior.
 
         O que a nova pergunta diz explicitamente prevalece; o resto vem de ``prev``.
         """
+        # "E o total dela?", depois da folha de maio, é o da folha.
+        about_someone = prev.has_subject() or prev.first_person or prev.pronoun or prev.cited
+        about_payroll = self.pronoun in ("dele", "dela") and not about_someone
         one_month = len(self.competencies) == 1
         competencies = list(self.competencies)
         if competencies and self.year_inferred and prev.competencies:
@@ -168,11 +192,13 @@ class QueryParams:
             repeats_month = self.aggregate and len(prev.competencies) == 1
             competencies = [] if repeats_month else list(prev.competencies)
 
-        subject = self if self.has_subject() else prev
+        subject = self._subject_after(prev)
+        same_subject = subject is prev or not prev.has_subject()
         # "E em junho?" depois de "qual o maior bônus?" quer o valor de junho, mas depois
         # de "quem recebeu mais em maio?" quer o ranking de junho.
         inherit = not one_month or prev.ranking
-        if prev.ranking and len(self.employees) == 1:
+        chosen = subject is not prev and len(subject.employees) == 1
+        if chosen and (prev.ranking or not self.has_subject()):
             inherit = False
         source = self if self.extreme or not inherit else prev
         return QueryParams(
@@ -180,13 +206,15 @@ class QueryParams:
             candidates=list(subject.candidates),
             unknown_name=subject.unknown_name,
             suggestions=list(subject.suggestions),
-            first_person=self.first_person or prev.first_person,
+            first_person=self.first_person or (prev.first_person and same_subject),
+            pronoun=None if about_payroll else self.pronoun or prev.pronoun,
             competencies=competencies,
             period_error=self.period_error,
             metrics=list(self.metrics or prev.metrics),
             missing_field=self.missing_field or (None if self.metrics else prev.missing_field),
             extreme=source.extreme,
             ranking=source.ranking,
+            by_month=(self.by_month or prev.by_month) and not one_month and not self.ranking,
             aggregate=self.aggregate or (prev.aggregate and not one_month),
         )
 
@@ -298,9 +326,12 @@ class PayrollRAG:
             unknown_name=found.unknown,
             suggestions=found.suggestions,
             first_person=bool(FIRST_PERSON_RE.search(q)),
+            pronoun=found.pronoun,
             metrics=self._detect_metrics(q),
             aggregate=contains_any(q, AGGREGATE_TERMS),
         )
+        if params.employees and INTRODUCTION_RE.search(q):
+            params.first_person = True
         try:
             period = parse_period(q, self.competencies)
             params.competencies = list(period.competencies)
@@ -319,6 +350,8 @@ class PayrollRAG:
         elif MORE_RE.search(q) or LESS_RE.search(q):
             params.extreme = "max" if MORE_RE.search(q) else "min"
             params.ranking = True
+        if params.extreme and len(params.competencies) != 1:
+            params.by_month = bool(BY_MONTH_RE.search(q))
         return params
 
     # ------------------------------------------------------------------ consulta
@@ -338,7 +371,12 @@ class PayrollRAG:
             params = self.parse(query)
             if context:
                 params = params.follow_up_of(QueryParams(**context))
+            elif params == QueryParams(employees=params.employees):
+                # Uma conversa que começa só com um nome: é quem está perguntando.
+                params.first_person = bool(params.employees)
             result = self._respond(params)
+            cited: list[str] = result["evidence"]["employee_ids"] if result["evidence"] else []
+            params.cited = cited if len(cited) == 1 else []
             result["params"] = asdict(params)
             return result
         except Exception:
@@ -376,7 +414,11 @@ class PayrollRAG:
             return f"Encontrei mais de um funcionário com esse nome: {names}. Qual deles?"
         if p.unknown_name and not p.employees:
             similar = join_pt([self.staff.label(i) for i in p.suggestions])
-            hint = f"Você quis dizer {similar}?" if similar else "Confira a grafia do nome."
+            month = p.competencies[0] if len(p.competencies) == 1 else self.competencies[-1]
+            everyone = f"folha de {format_competency(month).lower()}"
+            hint = f'Confira a grafia do nome. Para ver todos, pergunte, por exemplo, "{everyone}".'
+            if similar:
+                hint = f"Você quis dizer {similar}?"
             return f"Funcionário {p.unknown_name} não encontrado na folha de pagamento. {hint}"
         if p.period_error:
             return p.period_error
@@ -386,7 +428,8 @@ class PayrollRAG:
                 "benefícios (VT/VR), outros proventos, INSS, IRRF, outros descontos, líquido e "
                 "data de pagamento."
             )
-        if p.first_person and not p.employees:
+        about_one = p.first_person or (p.means_one() and not p.extreme)
+        if about_one and not p.employees:
             # Sem isto, "quanto recebi em maio?" mostrava o salário de todo mundo.
             return 'De qual funcionário? Responda com o nome ou o ID, por exemplo "Ana Souza".'
         return None
@@ -397,7 +440,7 @@ class PayrollRAG:
         return _short_list(shown, len(employees), noun)
 
     def _answer(self, p: QueryParams) -> _Answer:
-        if p.extreme and p.ranking and len(p.employees) != 1:
+        if p.extreme and (p.ranking or p.by_month) and len(p.employees) != 1:
             return self._answer_ranking(p)
         if p.extreme:
             return self._answer_extreme(p)
@@ -535,7 +578,10 @@ class PayrollRAG:
         return _Answer("\n".join(lines), rows, "single_record")
 
     def _answer_comparison(self, p: QueryParams) -> _Answer:
-        """ "Compare Ana e Bruno em maio": uma seção por funcionário e a diferença."""
+        """ "Compare Ana e Bruno em maio": uma seção por funcionário e a diferença.
+
+        "Total da Ana e do Bruno em maio" traz a soma e a média no lugar da diferença.
+        """
         m = self._value_metrics(p)[0]
         sections: list[str] = []
         frames: list[pd.DataFrame] = []
@@ -552,7 +598,13 @@ class PayrollRAG:
         if not frames:
             raise _NoData("\n\n".join(sections))
 
-        if len(totals) == 2 and (p.competencies or p.aggregate) and p.metrics != ["payment_date"]:
+        if len(totals) > 1 and p.aggregate:
+            together = sum(totals.values())
+            sections.append(
+                f"{m.total} de {join_pt(list(totals))}: {format_currency(together)} "
+                f"(média por pessoa: {format_currency(together / len(totals))})."
+            )
+        elif len(totals) == 2 and p.competencies and p.metrics != ["payment_date"]:
             (first, a), (second, b) = totals.items()
             if a == b:
                 sections.append(f"Diferença de {m.short}: nenhuma, o valor é igual para os dois.")
@@ -563,19 +615,28 @@ class PayrollRAG:
         return _Answer("\n\n".join(sections), pd.concat(frames), "comparison")
 
     def _answer_ranking(self, p: QueryParams) -> _Answer:
-        """ "Quem recebeu mais no 1º trimestre?": compara o total de cada pessoa."""
+        """Compara o total de cada pessoa ("quem recebeu mais?") ou mês ("qual a maior folha?")."""
         m = self._value_metrics(p)[0]
         rows = self._rows(p.employees, p.competencies)
-        totals = rows.groupby("employee_id")[m.column].sum().round(2)
+        column = "competency" if p.by_month else "employee_id"
+        totals = rows.groupby(column)[m.column].sum().round(2)
         target = float(totals.max() if p.extreme == "max" else totals.min())
         winners = [str(i) for i in totals.index[totals == target]]
-        names = self._names(winners, "funcionários")
+        everyone = ""
+        if p.by_month:
+            shown = [f"{format_competency(c)} ({c})" for c in winners[:_MAX_NAMES]]
+            names = _short_list(shown, len(winners), "meses")
+            staff = self._names(p.employees, "funcionários") if p.employees else ""
+            everyone = f", somando {staff or 'todos os funcionários'}"
+        else:
+            names = self._names(winners, "funcionários")
         size = "maior" if p.extreme == "max" else "menor"
-        what = m.noun if len(p.competencies) == 1 else f"{m.total[0].lower()}{m.total[1:]}"
+        one_month = len(p.competencies) == 1
+        what = m.noun if one_month else f"{m.total[0].lower()}{m.total[1:]}"
         verb, each = ("teve", "") if len(winners) == 1 else ("tiveram", " cada")
         scope = in_period(p.competencies) if p.competencies else "em todo o período disponível"
-        text = f"{names} {verb} o {size} {what} {scope}: {format_currency(target)}{each}."
-        return _Answer(text, rows[rows["employee_id"].isin(winners)], "ranking")
+        text = f"{names} {verb} o {size} {what} {scope}{everyone}: {format_currency(target)}{each}."
+        return _Answer(text, rows[rows[column].isin(winners)], "ranking")
 
     def _answer_extreme(self, p: QueryParams) -> _Answer:
         """ "Qual o maior bônus do Bruno?": o maior (ou menor) valor mensal, com empates."""

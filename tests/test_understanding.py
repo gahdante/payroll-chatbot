@@ -5,6 +5,7 @@ import pytest
 from app.tools.employees import EmployeeDirectory
 from app.tools.payroll_rag import PayrollRAG
 from app.tools.periods import PeriodError, compact_months, in_period, parse_period, period_label
+from app.tools.vocabulary import ROLE_OF, ROLES
 
 # Folha com dados de jan/2025 a jun/2025, como a do desafio.
 AVAILABLE = [f"2025-{m:02d}" for m in range(1, 7)]
@@ -153,6 +154,10 @@ class TestEmployees:
             ("INSS da Clara Nunes em maio", ["E007"]),
             ("Quanto o Marco recebeu em março?", ["E004"]),
             ("Holerite do João Silva (E009)", ["E009"]),
+            ("marco em maio/2025", ["E004"]),
+            ("inss da maria dias em maio", ["E006"]),  # "dias" também é uma palavra comum
+            ("Vale refeição da Clara Nunes", ["E007"]),
+            ("bruno vale refeição maio/2025", ["E002"]),
             # Grafias do mesmo nome
             ("Líquido da Anna Sousa", ["E001"]),
             ("Líquido do Brunno", ["E002"]),
@@ -186,12 +191,79 @@ class TestEmployees:
             ("Quanto a Ana Pereira recebeu?", "Ana Pereira"),
             ("quanto ana pereira recebeu?", "ana pereira"),
             ("Quanto a Ana Lima recebeu?", "Ana Lima"),
+            ("líquido de ana santos em maio", "ana santos"),
+            ("salário da ana paula foi quanto em maio?", "ana paula"),
+            # Sobrenomes que também são palavras das perguntas.
+            ("Líquido da Ana Dias em maio", "Ana Dias"),
+            ("holerite da ana campos de maio", "ana campos"),
+            ("Salário de Ana Vale em maio", "Ana Vale"),
         ],
     )
     def test_someone_else_is_never_shown(self, staff: EmployeeDirectory, query: str, unknown: str):
         found = staff.find(query)
         assert found.employees == [] and found.candidates == []
         assert found.unknown == unknown
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "salário de carlos em maio/2025",
+            "o salário de carlos foi quanto em maio/2025?",
+            "média salarial de carlos em 2025",
+            "em maio/2025, qual o líquido do carlos?",
+            "bônus de maio/2025 do carlos",
+            "salário da minha colega carlos em maio",
+            "me fala do carlos em maio/2025",
+            "você sabe quanto foi pago para o carlos em maio de 2025?",
+            "você sabe me dizer quanto recebeu o carlos em maio de 2025?",
+            "quanto recebeu carlos em maio?",
+            "quanto carlos vai receber em junho?",
+            "o carlos, quanto recebeu em maio?",
+            "e o carlos?",
+            # Pedidos curtos, como em uma busca
+            "carlos maio/2025",
+            "carlos: maio/2025",
+            "carlos inss maio/2025",
+            "holerite carlos maio/2025",
+            "líquido maio/2025 carlos",
+            "compare o carlos em maio e junho",
+            "compare carlos e fernanda em maio/2025",
+            "SALÁRIO DE CARLOS EM MAIO/2025",
+            "Salário De Carlos Em Maio/2025",
+        ],
+    )
+    def test_outsider_without_the_help_of_capitals(self, staff: EmployeeDirectory, query: str):
+        # Antes, estas perguntas mostravam o salário de todos os funcionários.
+        found = staff.find(query)
+        assert found.employees == [] and found.candidates == []
+        assert found.unknown is not None and found.unknown.lower() == "carlos"
+
+    @pytest.mark.parametrize(
+        ("query", "unknown"),
+        [
+            ("salário de joão pedro da rocha em maio", "joão pedro da rocha"),
+            ("salário da dona célia em maio", "célia"),
+            # Terminam como um verbo ou um advérbio, mas são nomes.
+            ("salário de osmar em maio", "osmar"),
+            ("salário de clemente em maio", "clemente"),
+            ("salário da conceição em maio", "conceição"),
+        ],
+    )
+    def test_whole_name_of_an_outsider(self, staff: EmployeeDirectory, query: str, unknown: str):
+        assert staff.find(query).unknown == unknown
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "ana souza e carlos em maio/2025",
+            "carlos e ana souza em maio/2025",
+            "compare a ana souza com o carlos em maio/2025",
+            "ana souza recebeu mais ou o carlos recebeu mais?",
+        ],
+    )
+    def test_outsider_beside_an_employee(self, staff: EmployeeDirectory, query: str):
+        found = staff.find(query)
+        assert (found.employees, found.unknown) == (["E001"], "carlos")
 
     @pytest.mark.parametrize(
         "query",
@@ -204,11 +276,32 @@ class TestEmployees:
             "Quantas horas extras por semana posso fazer?",
             "Quem recebeu mais em maio?",
             "Quanto De Vale Refeição Em Maio?",
+            # Palavras de fora do vocabulário que não estão no lugar de um nome.
+            "beleza, e a folha de maio/2025?",
+            "maravilha! agora a folha de junho/2025",
+            "Estou iniciando no RH e gostaria da folha de maio/2025",
+            "Peço que informe o total pago em maio/2025 para conferência",
+            "Verificar descontos de maio/2025",
+            "checar inss maio/2025",
+            "manda aê a folha maio/2025 rapidinho",
+            "Por favor, quero ver a prévia de maio/2025 de todos os funcionários da empresa",
+            "total liq. maio/2025",
+            "apuração de maio/2025",
+            "Quem lidera em bônus em 2025?",
+            "Que feriado cai em maio?",
         ],
     )
     def test_nobody_mentioned(self, staff: EmployeeDirectory, query: str):
         found = staff.find(query)
         assert (found.employees, found.candidates, found.unknown) == ([], [], None)
+
+    def test_marco_is_someone_even_if_not_an_employee(self):
+        staff = EmployeeDirectory([("E001", "Ana Souza")])
+        assert staff.find("quanto marco recebeu em maio?").unknown == "marco"
+        assert staff.find("quanto foi pago em marco?").unknown is None
+
+    def test_each_word_has_a_single_role(self):
+        assert len(ROLE_OF) == sum(len(words) for words in ROLES.values())
 
     def test_labels_separate_homonyms(self, staff: EmployeeDirectory):
         assert staff.label("E001") == "Ana Souza"
@@ -216,6 +309,7 @@ class TestEmployees:
 
     def test_suggestions(self, staff: EmployeeDirectory):
         assert staff.find("Quanto o Burno recebeu?").suggestions == ["E002"]
+        assert staff.find("holerite do burno em maio").suggestions == ["E002"]
 
 
 class TestMetrics:
@@ -231,6 +325,15 @@ class TestMetrics:
             ("salário bruto", ["gross"]),
             ("holerite com INSS", ["full"]),
             ("quanto recebeu", ["net_pay"]),
+            # Hífen, plural e outros nomes da mesma verba
+            ("salário-base", ["base_salary"]),
+            ("vale-transporte", ["benefits"]),
+            ("vales-refeição", ["benefits"]),
+            ("quanto pagou de IR", ["irrf"]),
+            ("IRPF", ["irrf"]),
+            ("gratificações", ["bonus"]),
+            ("quanto descontaram", ["deductions"]),
+            ("contracheques", ["full"]),
         ],
     )
     def test_metrics(self, query: str, expected: list[str]):

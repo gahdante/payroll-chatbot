@@ -101,44 +101,6 @@ def format_date(date_input: str | datetime) -> str:
         return "Data inválida"
 
 
-def parse_date(date_str: str) -> str | None:
-    """
-    Converte string de data para formato YYYY-MM-DD
-
-    Args:
-        date_str: String com data
-
-    Returns:
-        String no formato YYYY-MM-DD ou None se inválido
-    """
-    try:
-        if not date_str:
-            return None
-
-        # Remove espaços extras
-        date_str = date_str.strip()
-
-        # Tenta diferentes formatos de entrada
-        formats = [
-            "%d/%m/%Y",  # 28/01/2025
-            "%d-%m-%Y",  # 28-01-2025
-            "%Y-%m-%d",  # 2025-01-28
-            "%Y/%m/%d",  # 2025/01/28
-        ]
-
-        for fmt in formats:
-            try:
-                date_obj = datetime.strptime(date_str, fmt)
-                return date_obj.strftime("%Y-%m-%d")
-            except ValueError:
-                continue
-
-        return None
-
-    except (ValueError, TypeError, AttributeError):
-        return None
-
-
 def format_competency(competency: str) -> str:
     """
     Formata competência para exibição

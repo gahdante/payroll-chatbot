@@ -12,11 +12,13 @@ livremente por meio de um LLM.
   opcional e uma base local de legislação trabalhista.
 - **Conversa**: OpenAI ou qualquer API compatível (Groq, Ollama...). É opcional: sem LLM, a folha
   e a web continuam funcionando.
-- **Memória curta**: "Quanto a Ana recebeu em maio/2025?" → "E em junho?" → "E o Bruno?".
+- **Memória curta**: "Quanto a Ana recebeu em maio/2025?" → "E em junho?" → "E o Bruno?" → "Qual
+  foi o INSS dele?".
 
 ## Como rodar
 
-Requer Python 3.11 ou superior. O frontend requer também Node.js 18 ou superior.
+Requer Python 3.11 ou superior: o 3.10 [saiu de suporte](https://peps.python.org/pep-0619/) em
+outubro de 2026 e o pandas 3 não o aceita. O frontend requer também Node.js 18 ou superior.
 
 ```bash
 git clone https://github.com/gahdante/payroll-chatbot.git
@@ -39,6 +41,9 @@ cd frontend
 npm install
 npm start                       # http://localhost:3000
 ```
+
+Se a API estiver em outro endereço, copie `frontend/.env.example` para `frontend/.env` e ajuste
+`REACT_APP_API_URL`.
 
 Para desenvolver, `python run.py` sobe a mesma API e a reinicia a cada mudança no código.
 
@@ -78,12 +83,13 @@ OPENAI_MODEL=...                # um modelo disponível na sua conta
 Também funcionam, entre outras:
 
 - **Comparações e rankings**: "Compare o líquido da Ana e do Bruno em maio/25", "Quem recebeu mais
-  no 1º trimestre?"
+  no 1º trimestre?", "Qual mês teve a maior folha?"
 - **Detalhamento**: "Holerite do Bruno em abril/2025", "Salário bruto da Ana em maio", "INSS e IRRF
   da Ana de janeiro a março"
 - **Períodos em vários formatos**: `maio/2025`, `mai/25`, `05/2025`, `2025-05`, `28/05/2025`,
   `1T25`, "último trimestre", "desde abril"
-- **Nomes escritos de outro jeito**: sem acento, só o primeiro nome, "Anna Sousa" ou o ID
+- **Nomes escritos de outro jeito**: sem acento ou maiúsculas, só o primeiro nome, "Anna Sousa" ou
+  o ID
 - **Web**: "Traga a taxa Selic atual e cite a fonte", "Qual o salário mínimo hoje?", "Como calcular
   férias proporcionais?"
 
@@ -181,6 +187,9 @@ o que responder ("Qual a diferença entre bruto e líquido?"), a pergunta vai pa
 **Na dúvida, perguntar.** Responder com a pessoa errada expõe o salário de alguém. "Quanto recebi?"
 pergunta de quem se trata, "Ana" com duas Anas na folha pede o sobrenome, "Carla Souza" não vira Ana
 Souza, e "horas extras" avisa que essa verba não existe nesta folha, em vez de mostrar o líquido.
+Vale também para quem digita tudo em minúsculas: em "salário de carlos em maio", o lugar da palavra
+na frase indica que se trata de uma pessoa, e a resposta é que não há Carlos na folha, em vez do
+salário de todos.
 
 **Memória de parâmetros, não de texto.** Cada sessão guarda o que foi entendido da última consulta
 (funcionário, período, verba). "E em junho?" troca só o período, sem depender de um LLM para reler a
@@ -229,9 +238,9 @@ Tempo para responder com folhas sintéticas de 12 meses (mediana, `python script
 
 | Funcionários | Registros | Mês de uma pessoa | Trimestre | Folha do mês | Carga do CSV |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1.000 | 12 mil | 2,2 ms | 2,5 ms | 2,7 ms | 0,04 s |
-| 10.000 | 120 mil | 2,2 ms | 2,5 ms | 4,1 ms | 0,4 s |
-| 50.000 | 600 mil | 2,3 ms | 2,6 ms | 11,9 ms | 2,3 s |
+| 1.000 | 12 mil | 2,3 ms | 2,6 ms | 2,9 ms | 0,05 s |
+| 10.000 | 120 mil | 2,3 ms | 2,6 ms | 4,4 ms | 0,4 s |
+| 50.000 | 600 mil | 2,4 ms | 2,8 ms | 12,0 ms | 2,3 s |
 
 Consultar uma pessoa não fica mais lento quando a empresa cresce, porque nomes, IDs e meses são
 indexados na carga em vez de procurados a cada pergunta. Uma instância atende cerca de **300
@@ -259,7 +268,8 @@ A imagem de contêiner já existe, com `/health` para o orquestrador e `/metrics
   preciso autenticar e restringir cada um ao próprio holerite, com exceção do RH, antes de qualquer
   outra melhoria. Todas as leituras passam por `PayrollRAG._rows`, o ponto certo para esse filtro.
 - **A interpretação é por regras.** Perguntas muito fora do padrão podem não ser entendidas, e
-  filtros por valor ("quem ganhou mais de 5 mil?") não são aplicados.
+  filtros por valor ("quem ganhou mais de 5 mil?") não são aplicados. "marco", sem cedilha, é lido
+  como o mês quando a frase não deixa claro que é uma pessoa.
 - **As sessões se perdem quando a API reinicia**, e mudanças no CSV só valem depois disso.
 - **As proteções contra prompt injection e valores inventados são heurísticas**: cobrem os casos
   comuns, não todos. A garantia forte é que o LLM não recebe os valores da folha.
@@ -267,6 +277,10 @@ A imagem de contêiner já existe, com `/health` para o orquestrador e `/metrics
   empresa, use um modelo local pelo `OPENAI_BASE_URL`.
 - **A base local de legislação é pequena** e resume regras estáveis. Valores que mudam todo ano, como
   as faixas do INSS e do IRRF, ficam para a fonte citada.
+- **A interface usa o Create React App, que foi
+  [descontinuado](https://react.dev/blog/2025/02/14/sunsetting-create-react-app).** Os alertas que
+  restam no `npm audit` vêm dele, que só roda ao desenvolver e ao gerar o build: nenhum pacote que
+  chega ao navegador tem alerta. O próximo passo é migrar para o Vite.
 
 ## Testes e qualidade
 
@@ -302,7 +316,7 @@ app/
 │   ├── payroll_rag.py      # consulta a folha e monta a resposta com a fonte
 │   ├── employees.py        # acha a pessoa citada na pergunta
 │   ├── periods.py          # lê competências e períodos em português
-│   ├── vocabulary.py       # termos da folha
+│   ├── vocabulary.py       # termos da folha e o papel de cada palavra na frase
 │   └── web_search.py       # Banco Central, Tavily e base local
 └── utils/                  # formatação, textos, configuração e cache
 data/payroll.csv            # dataset do desafio

@@ -6,7 +6,7 @@ import pytest
 
 from app.tools.payroll_rag import PayrollRAG
 from app.tools.web_search import WebSearch
-from app.utils.formatting import format_currency, format_date, parse_currency, parse_date
+from app.utils.formatting import format_currency, format_date, parse_currency
 from app.utils.models import ChatRequest, ChatResponse
 
 
@@ -123,7 +123,6 @@ class TestFormatting:
 
     def test_dates(self):
         assert format_date("2025-05-28") == "28/05/2025"
-        assert parse_date("28/05/2025") == "2025-05-28"
 
 
 class TestModels:

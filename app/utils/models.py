@@ -5,6 +5,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
+from .text import sanitize
+
 # O frontend usa os mesmos limites (frontend/src/apiErrors.js).
 MAX_MESSAGE_LENGTH = 1000
 # Um UUID tem 36 caracteres; o limite evita IDs enormes guardados em memória.
@@ -25,8 +27,8 @@ class ChatRequest(BaseModel):
 
     @field_validator("message")
     @classmethod
-    def _not_blank(cls, value: str) -> str:
-        value = value.strip()
+    def _clean(cls, value: str) -> str:
+        value = sanitize(value)
         if not value:
             raise ValueError("Mensagem não pode estar vazia")
         return value
@@ -36,7 +38,9 @@ class ChatResponse(BaseModel):
     """Resposta do endpoint de chat."""
 
     response: str = Field(..., description="Resposta do chatbot")
-    tool_used: str = Field(..., description="Ferramenta usada: rag, web, general ou error")
+    tool_used: str = Field(
+        ..., description="Ferramenta usada: rag, web, general, guardrail ou error"
+    )
     evidence: dict[str, Any] | None = Field(
         default=None, description="Fontes/evidências da resposta"
     )

@@ -1,8 +1,9 @@
 # Dependências de desenvolvimento: testes, lint e checagem de tipos.
 -r requirements.txt
-pytest>=7.4.0
-pytest-asyncio>=0.23.0
-pytest-cov>=4.1.0
-pandas-stubs>=2.0.0
-ruff>=0.6.0
-basedpyright>=1.20.0
+pytest>=8.2,<10
+pytest-asyncio>=1.0,<2
+pytest-cov>=5.0,<8
+# Versão exata: uma regra nova nestas ferramentas faria o CI falhar sem o código mudar.
+pandas-stubs==3.1.2.261202
+ruff==0.17.8
+basedpyright==1.40.3

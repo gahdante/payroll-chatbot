@@ -13,6 +13,22 @@ def normalize(text: str) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
+def sanitize(text: str) -> str:
+    """Tira caracteres invisíveis e de controle e junta espaços repetidos.
+
+    Caracteres de largura zero ou que invertem a direção do texto escondem instruções de
+    quem lê a mensagem, e não têm uso em uma pergunta.
+    """
+    kept: list[str] = []
+    for ch in text:
+        category = unicodedata.category(ch)
+        if category == "Cc":
+            kept.append(" ")
+        elif not category.startswith("C"):
+            kept.append(ch)
+    return re.sub(r"\s+", " ", "".join(kept)).strip()
+
+
 @cache
 def _terms_pattern(terms: tuple[str, ...]) -> Pattern[str]:
     alternatives = "|".join(

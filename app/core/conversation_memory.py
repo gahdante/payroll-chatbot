@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..utils.text import contains_any
+from .guardrails import looks_like_injection, mask_amounts
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,6 @@ class Message:
     content: str
     timestamp: datetime
     tool_used: str | None = None
-    evidence: dict[str, Any] | None = None
 
 
 @dataclass
@@ -43,6 +43,9 @@ class ConversationContext:
     session_id: str
     messages: list[Message] = field(default_factory=list)
     context_data: dict[str, Any] = field(default_factory=dict)
+    # Quem e quais meses já apareceram nas evidências.
+    employees: set[str] = field(default_factory=set)
+    competencies: set[str] = field(default_factory=set)
     last_activity: datetime = field(default_factory=_now)
     created_at: datetime = field(default_factory=_now)
 
@@ -60,6 +63,12 @@ class ConversationMemory:
         self.max_messages_per_session = max_messages_per_session
         self.session_timeout = session_timeout
         self.sessions: dict[str, ConversationContext] = {}
+
+    def open_session(self, session_id: str | None = None) -> str:
+        """Devolve a sessão ``session_id`` e, se ela não existe, cria."""
+        if session_id and session_id in self.sessions:
+            return session_id
+        return self.create_session(session_id)
 
     def create_session(self, session_id: str | None = None) -> str:
         """Cria uma sessão e devolve o ID.
@@ -83,21 +92,22 @@ class ConversationMemory:
         tool_used: str | None = None,
         evidence: dict[str, Any] | None = None,
     ) -> bool:
-        """Adiciona uma mensagem à sessão. Retorna False se a sessão não existe."""
+        """Adiciona uma mensagem à sessão. Retorna False se a sessão não existe.
+
+        Da evidência ficam só os nomes e as competências, para o resumo da sessão: ela pode
+        ter 100 registros, e guardá-la inteira a cada resposta encheria a memória.
+        """
         session = self.sessions.get(session_id)
         if session is None:
             logger.warning("Sessão não encontrada: %s", session_id)
             return False
 
         session.messages.append(
-            Message(
-                role=role,
-                content=content,
-                timestamp=_now(),
-                tool_used=tool_used,
-                evidence=evidence,
-            )
+            Message(role=role, content=content, timestamp=_now(), tool_used=tool_used)
         )
+        sources: list[dict[str, Any]] = (evidence or {}).get("sources") or []
+        session.employees.update(s["name"] for s in sources if s.get("name"))
+        session.competencies.update(s["competency"] for s in sources if s.get("competency"))
         session.last_activity = _now()
         if len(session.messages) > self.max_messages_per_session:
             session.messages = session.messages[-self.max_messages_per_session :]
@@ -107,15 +117,21 @@ class ConversationMemory:
         """
         Histórico recente no formato do chat da OpenAI, sem a última mensagem
         (que é a que está sendo processada agora).
+
+        O LLM é um serviço de terceiros: os valores das respostas de folha vão ocultos,
+        e mensagens com cara de prompt injection ficam de fora.
         """
         if session_id not in self.sessions:
             return []
 
         previous = self.sessions[session_id].messages[:-1]
         history = [
-            {"role": msg.role, "content": msg.content}
+            {
+                "role": msg.role,
+                "content": mask_amounts(msg.content) if msg.tool_used == "rag" else msg.content,
+            }
             for msg in previous
-            if msg.role in ("user", "assistant")
+            if msg.role in ("user", "assistant") and not looks_like_injection(msg.content)
         ]
         return history[-max_messages:]
 
@@ -129,20 +145,11 @@ class ConversationMemory:
         if session is None:
             return {}
 
-        # Funcionários e competências saem das evidências do RAG, não de texto livre.
         tools_used: set[str] = set()
         topics: set[str] = set()
-        employees: set[str] = set()
-        competencies: set[str] = set()
         for message in session.messages:
             if message.tool_used:
                 tools_used.add(message.tool_used)
-            sources: list[dict[str, Any]] = (message.evidence or {}).get("sources") or []
-            for source in sources:
-                if source.get("name"):
-                    employees.add(source["name"])
-                if source.get("competency"):
-                    competencies.add(source["competency"])
             if message.role == "user":
                 topics.update(
                     topic
@@ -157,8 +164,9 @@ class ConversationMemory:
             "created_at": session.created_at.isoformat(),
             "tools_used": sorted(tools_used),
             "topics_discussed": sorted(topics),
-            "employee_mentions": sorted(employees),
-            "competencies_mentioned": sorted(competencies),
+            # Das evidências do RAG, não de texto livre.
+            "employee_mentions": sorted(session.employees),
+            "competencies_mentioned": sorted(session.competencies),
         }
 
     def update_context_data(self, session_id: str, key: str, value: Any) -> bool:

@@ -1,5 +1,6 @@
 """Regressões: perguntas que recebiam resposta errada antes da revisão."""
 
+import os
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ import pandas as pd
 import pytest
 import uvicorn
 
+import app.__main__ as app_main
 import run
 from app.core.agent import PayrollAgent
 from app.core.conversation_memory import ConversationMemory
@@ -301,6 +303,18 @@ class TestRunScript:
         assert project[0]["host"] == "127.0.0.2"
         assert project[0]["port"] == 9999
         assert project[0]["log_level"] == "debug"
+
+    def test_python_m_app(self, project: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("WEB_CONCURRENCY", "4")  # várias cópias separariam as sessões
+        app_main.main()
+        assert (project[0]["port"], project[0]["reload"]) == (9999, False)
+        assert "WEB_CONCURRENCY" not in os.environ
+
+    @pytest.mark.usefixtures("project")
+    def test_invalid_number_is_explained(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("PORT", "oito mil")
+        with pytest.raises(ValueError, match=r"PORT='oito mil' não é um número inteiro"):
+            app_main.main()
 
     def test_shell_variable_wins_over_env_file(
         self, project: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch

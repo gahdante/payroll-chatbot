@@ -1,46 +1,105 @@
-"""Busca na web para dúvidas de legislação trabalhista.
+"""Busca na web e indicadores oficiais, sempre com a fonte citada.
 
-- Selic: consulta ao vivo a série 432 (meta Selic) da API pública do Banco
-  Central, que não exige chave.
-- Demais temas: Google Custom Search API quando ``GOOGLE_API_KEY`` e
-  ``GOOGLE_SEARCH_ENGINE_ID`` estão configurados. Atenção: essa API não aceita
-  novos clientes e será desligada pelo Google em 01/01/2027.
-- Sem busca ao vivo, cai em uma base de referência local, e a resposta avisa
-  que o dado pode estar desatualizado.
+Na ordem em que são tentados:
+
+1. Indicadores (Selic, dólar, IPCA, CDI, salário mínimo): ao vivo, na API pública do Banco
+   Central, que não exige chave.
+2. Busca livre na internet pela Tavily, se ``TAVILY_API_KEY`` estiver definida.
+3. Base de referência local de legislação trabalhista; a resposta avisa que o dado pode
+   estar desatualizado.
 """
 
 import logging
-import os
+from calendar import monthrange
+from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
 import httpx
 
-from ..utils.text import contains_any
+from ..core.guardrails import looks_like_injection
+from ..utils.cache import TTLCache
+from ..utils.env import env_str
+from ..utils.formatting import format_competency, format_currency
+from ..utils.text import contains_any, normalize
+from .periods import PeriodError, parse_period
 
 logger = logging.getLogger(__name__)
 
-# Rede/status HTTP, JSON inválido, resposta sem o formato esperado, valor não numérico.
-_BCB_ERRORS = (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, ArithmeticError)
+# Rede, status HTTP, JSON inválido ou resposta fora do formato esperado.
+_SOURCE_ERRORS = (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, ArithmeticError)
 
+_SGS_SITE = "https://www3.bcb.gov.br/sgspub"
 _FALLBACK_NOTE = (
     "Resposta baseada em uma base de referência local e que pode estar desatualizada. "
     "Confirme na fonte oficial citada."
 )
+_NO_SEARCH = (
+    "Não tenho como pesquisar isso: a busca livre na internet não está configurada (falta "
+    "TAVILY_API_KEY) ou não encontrou nada. Ainda assim, consulto ao vivo a Selic, o dólar, "
+    "o IPCA, o CDI e o salário mínimo, e respondo sobre férias, 13º, FGTS, INSS, IRRF, aviso "
+    "prévio e rescisão."
+)
 
-_CLT_ENTRY = {
-    "title": "Consolidação das Leis do Trabalho (CLT)",
-    "url": "https://www.planalto.gov.br/ccivil_03/decreto-lei/del5452.htm",
-    "snippet": "A CLT (Decreto-Lei 5.452/1943) reúne as normas que regulam as relações de trabalho no Brasil.",
-    "reference": "Decreto-Lei nº 5.452/1943",
-}
+
+@dataclass(frozen=True)
+class _Indicator:
+    """Série do SGS, o sistema de séries temporais do Banco Central."""
+
+    terms: tuple[str, ...]
+    series: int
+    label: str
+    about: str
+    unit: str = ""  # texto depois do número; vazio = valor em reais
+    decimals: int = 2
+    monthly: bool = False
+
+    def format(self, raw: str) -> str:
+        if not self.unit and self.decimals == 2:
+            return format_currency(Decimal(raw))
+        number = f"{Decimal(raw):.{self.decimals}f}".replace(".", ",")
+        return f"{number}{self.unit}" if self.unit else f"R$ {number}"
+
+
+_INDICATORS = (
+    _Indicator(
+        ("salario minimo",),
+        1619,
+        "Salário mínimo",
+        "É fixado em lei federal e reajustado todo ano; alguns estados têm pisos maiores.",
+        monthly=True,
+    ),
+    _Indicator(("cdi",), 4389, "CDI", "Acompanha de perto a taxa Selic.", "% ao ano"),
+    _Indicator(
+        ("ipca", "inflacao"),
+        13522,
+        "IPCA acumulado",
+        "É a inflação oficial do país, medida pelo IBGE.",
+        "% em 12 meses",
+        monthly=True,
+    ),
+    _Indicator(
+        ("dolar",),
+        1,
+        "Dólar comercial (venda)",
+        "Cotação de referência (PTAX) do último dia útil divulgado.",
+        decimals=4,
+    ),
+    _Indicator(
+        ("selic", "taxa basica", "taxa de juros"),
+        432,
+        "Taxa Selic (meta definida pelo Copom)",
+        "É a taxa básica de juros da economia brasileira.",
+        "% ao ano",
+    ),
+)
 
 # Base de referência local. Cada tema casa por palavra inteira, sem acento e sem
 # diferenciar maiúsculas (ver utils.text). Vale o primeiro tema que casar, então
 # os mais específicos vêm antes. Só regras estáveis: valores que mudam todo ano
-# (salário mínimo, faixas de IRRF e INSS) ficam para a fonte oficial citada.
-_REFERENCE = [
+# (faixas de IRRF e INSS) ficam para a fonte oficial citada.
+_REFERENCE: list[tuple[tuple[str, ...], dict[str, str]]] = [
     (
         ("selic", "taxa basica", "taxa de juros"),
         {
@@ -138,138 +197,165 @@ _REFERENCE = [
             "detail": "A 1ª parcela vai até 30/11 e a 2ª até 20/12.",
         },
     ),
+    (
+        ("clt", "lei", "leis", "legislacao", "trabalhista"),
+        {
+            "title": "Consolidação das Leis do Trabalho (CLT)",
+            "url": "https://www.planalto.gov.br/ccivil_03/decreto-lei/del5452.htm",
+            "snippet": "A CLT (Decreto-Lei 5.452/1943) reúne as normas que regulam as relações de trabalho no Brasil.",
+            "reference": "Decreto-Lei nº 5.452/1943",
+        },
+    ),
 ]
 
 
 class WebSearch:
-    """Busca na web (Google CSE) com fallback para base de referência local."""
+    """Responde perguntas gerais com uma fonte que a pessoa pode conferir."""
 
-    GOOGLE_ENDPOINT = "https://www.googleapis.com/customsearch/v1"
-    BCB_SELIC_SERIES = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.432/dados"
-    BCB_SELIC_PAGE = "https://www.bcb.gov.br/controleinflacao/taxaselic"
+    TAVILY_ENDPOINT = "https://api.tavily.com/search"
+    BCB_SERIES = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{series}/dados"
 
     def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
-        self.api_key = os.getenv("GOOGLE_API_KEY")
-        self.search_engine_id = os.getenv("GOOGLE_SEARCH_ENGINE_ID")
-        self.use_fallback = not (self.api_key and self.search_engine_id)
+        self.api_key = env_str("TAVILY_API_KEY")
+        self.use_fallback = not self.api_key
         if self.use_fallback:
-            logger.info("Busca web sem Google CSE: usando a base de referência local.")
+            logger.info("Sem TAVILY_API_KEY: busca livre desligada, só indicadores e base local.")
         self._transport = transport  # injetável nos testes (httpx.MockTransport)
+        self._http: httpx.AsyncClient | None = None
+        # A mesma pergunta não volta à internet a cada vez.
+        self._indicators_cache = TTLCache(ttl=60 * 60)
+        self._search_cache = TTLCache(ttl=15 * 60)
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=10.0, transport=self._transport)
+        """Um cliente só, para reaproveitar as conexões."""
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=6.0, transport=self._transport)
+        return self._http
 
-    async def search(self, query: str) -> dict[str, Any]:
-        if self.use_fallback:
-            return self._reference_search(query)
-        try:
-            return await self._google_search(query)
-        except (httpx.HTTPError, ValueError) as exc:  # rede, status HTTP ou JSON inválido
-            logger.warning("Busca Google falhou (%s); usando base de referência.", exc)
-            return self._reference_search(query)
-
-    async def _google_search(self, query: str) -> dict[str, Any]:
-        params = {
-            "key": self.api_key,
-            "cx": self.search_engine_id,
-            "q": query,
-            "num": 5,
-            "lr": "lang_pt",
-        }
-        async with self._client() as client:
-            resp = await client.get(self.GOOGLE_ENDPOINT, params=params)
-            resp.raise_for_status()
-            payload = resp.json()
-
-        results = [
-            {
-                "title": item.get("title", ""),
-                "url": item.get("link", ""),
-                "snippet": item.get("snippet", ""),
-            }
-            for item in payload.get("items", [])
-        ]
-        return {"success": bool(results), "results": results, "query": query, "fallback": False}
-
-    def _reference_search(self, query: str) -> dict[str, Any]:
-        chosen = next(
-            (entry for keys, entry in _REFERENCE if contains_any(query, keys)), _CLT_ENTRY
-        )
-        return {"success": True, "results": [chosen], "query": query, "fallback": True}
-
-    async def _selic_bcb(self, today: date | None = None) -> dict[str, Any]:
-        """Meta Selic vigente, direto da série 432 do SGS/Banco Central.
-
-        Consulta por intervalo até hoje: ``ultimos/1`` devolve a data da próxima
-        reunião do Copom, que fica no futuro.
-        """
-        today = today or date.today()
-        params = {
-            "formato": "json",
-            "dataInicial": (today - timedelta(days=30)).strftime("%d/%m/%Y"),
-            "dataFinal": today.strftime("%d/%m/%Y"),
-        }
-        async with self._client() as client:
-            resp = await client.get(self.BCB_SELIC_SERIES, params=params)
-            resp.raise_for_status()
-            series = resp.json()
-
-        latest = series[-1]
-        rate = f"{Decimal(latest['valor']):.2f}".replace(".", ",")
-        day = latest["data"]
-        data = (
-            f"Taxa Selic (meta definida pelo Copom): {rate}% ao ano, em vigor em {day}.\n\n"
-            f"Fonte: Banco Central do Brasil — SGS, série 432 ({self.BCB_SELIC_PAGE})"
-        )
-        evidence = {
-            "sources": [
-                {
-                    "title": "Banco Central do Brasil — Meta Selic (SGS, série 432)",
-                    "url": self.BCB_SELIC_PAGE,
-                    "snippet": f"Meta Selic de {rate}% a.a. em {day}.",
-                }
-            ],
-            "query_type": "web",
-        }
-        return {"success": True, "data": data, "evidence": evidence}
+    async def aclose(self) -> None:
+        if self._http is not None:
+            await self._http.aclose()
 
     async def search_with_citation(self, query: str) -> dict[str, Any]:
-        if contains_any(query, ("selic",)):
+        """Resposta em texto (``data``) e as fontes (``evidence``)."""
+        indicator = next((i for i in _INDICATORS if contains_any(query, i.terms)), None)
+        if indicator:
             try:
-                return await self._selic_bcb()
-            except _BCB_ERRORS as exc:
-                logger.warning("Consulta da Selic no BCB falhou (%s); seguindo com a busca.", exc)
+                return await self._indicator(indicator, query)
+            except _SOURCE_ERRORS as exc:
+                logger.warning("Série %s do BCB falhou: %s", indicator.series, type(exc).__name__)
+        if not self.use_fallback:
+            try:
+                if found := await self._tavily(query):
+                    return found
+            except _SOURCE_ERRORS as exc:
+                logger.warning("Busca na Tavily falhou: %s", type(exc).__name__)
+        if found := self._reference(query):
+            return found
+        if indicator:
+            text = (
+                f"Não consegui consultar no Banco Central: {indicator.label}. "
+                f"Tente de novo em instantes ou veja a série {indicator.series} em {_SGS_SITE}."
+            )
+            return {"success": False, "data": text, "evidence": None}
+        return {"success": False, "data": _NO_SEARCH, "evidence": None, "no_match": True}
 
-        result = await self.search(query)  # já cai na base local se a busca falhar
-        results: list[dict[str, Any]] = result.get("results", [])
-        if not result.get("success") or not results:
-            return {
-                "success": False,
-                "data": "Nenhum resultado encontrado na busca.",
-                "evidence": None,
-            }
+    # --------------------------------------------------------------- indicadores
+    @staticmethod
+    def _window(query: str, monthly: bool, today: date) -> tuple[date, date]:
+        """Intervalo a consultar: o período citado na pergunta ou o mais recente."""
+        try:
+            asked = parse_period(query, []).competencies
+        except PeriodError:
+            asked = ()
+        if asked:
+            first, last = asked[0], asked[-1]
+            year, month = int(last[:4]), int(last[5:7])
+            end = date(year, month, monthrange(year, month)[1])
+            return date(int(first[:4]), int(first[5:7]), 1), min(end, today)
+        # Termina hoje: a série da Selic já traz datas futuras, até a próxima reunião.
+        return today - timedelta(days=120 if monthly else 30), today
 
-        top = results[0]
-        lines = [f'Sobre "{query}":', "", top.get("snippet", "")]
-        if top.get("reference"):
-            lines.append(f"Base legal: {top['reference']}")
-        if top.get("detail"):
-            lines.append(top["detail"])
-        lines += ["", f"Fonte: {top.get('url', 'sem URL')}"]
-        data = "\n".join(line for line in lines if line is not None)
+    async def _indicator(self, indicator: _Indicator, query: str) -> dict[str, Any]:
+        start, end = self._window(query, indicator.monthly, date.today())
+        key = f"{indicator.series}:{start}:{end}"
+        if cached := self._indicators_cache.get(key):
+            return cached
 
-        evidence = {
-            "sources": [
-                {
-                    "title": r.get("title", ""),
-                    "url": r.get("url", ""),
-                    "snippet": r.get("snippet", ""),
-                }
-                for r in results
-            ],
-            "query_type": "web",
+        url = self.BCB_SERIES.format(series=indicator.series)
+        params = {
+            "formato": "json",
+            "dataInicial": start.strftime("%d/%m/%Y"),
+            "dataFinal": end.strftime("%d/%m/%Y"),
         }
-        out: dict[str, Any] = {"success": True, "data": data, "evidence": evidence}
-        if result.get("fallback"):
-            out["note"] = _FALLBACK_NOTE
-        return out
+        response = await self._client().get(url, params=params)
+        response.raise_for_status()
+        latest = response.json()[-1]
+
+        value, day = indicator.format(latest["valor"]), latest["data"]
+        when = f"em vigor em {day}"
+        if indicator.monthly:
+            when = f"referente a {format_competency(f'{day[6:]}-{day[3:5]}')}"
+        title = f"Banco Central do Brasil — SGS, série {indicator.series}"
+        link = str(response.url).replace("%2F", "/")  # as datas ficam legíveis
+        source = {
+            "title": title,
+            "url": link,
+            "snippet": f"{indicator.label}: {value}, {when}.",
+        }
+        found = {
+            "success": True,
+            "data": f"{indicator.label}: {value}, {when}.\n{indicator.about}\n\n"
+            f"Fonte: {title} ({link})",
+            "evidence": {"sources": [source], "query_type": "web"},
+        }
+        self._indicators_cache.set(key, found)
+        return found
+
+    # --------------------------------------------------------------- busca livre
+    async def _tavily(self, query: str) -> dict[str, Any] | None:
+        key = normalize(query)
+        if cached := self._search_cache.get(key):
+            return cached
+        response = await self._client().post(
+            self.TAVILY_ENDPOINT,
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            json={"query": query, "max_results": 5, "country": "brazil"},
+        )
+        response.raise_for_status()
+        sources = [
+            {"title": r["title"], "url": r["url"], "snippet": r["content"][:400]}
+            for r in response.json()["results"]
+            # Conteúdo de terceiros: fora o que tenta dar ordens ao chatbot e links estranhos.
+            if r["url"].startswith(("https://", "http://"))
+            and not looks_like_injection(f"{r['title']}\n{r['content']}")
+        ]
+        if not sources:
+            return None
+
+        lines = ["Encontrei na internet:"]
+        lines += [f"\n{s['title']}\n{s['snippet']}\nFonte: {s['url']}" for s in sources[:3]]
+        found = {
+            "success": True,
+            "data": "\n".join(lines),
+            "evidence": {"sources": sources, "query_type": "web"},
+        }
+        self._search_cache.set(key, found)
+        return found
+
+    # ---------------------------------------------------------------- base local
+    @staticmethod
+    def _reference(query: str) -> dict[str, Any] | None:
+        entry = next((entry for keys, entry in _REFERENCE if contains_any(query, keys)), None)
+        if entry is None:
+            return None
+        lines = [entry["snippet"], f"Base legal: {entry['reference']}"]
+        if "detail" in entry:
+            lines.append(entry["detail"])
+        source = {key: entry[key] for key in ("title", "url", "snippet")}
+        return {
+            "success": True,
+            "data": "\n".join([*lines, "", f"Fonte: {entry['url']}"]),
+            "evidence": {"sources": [source], "query_type": "web"},
+            "note": _FALLBACK_NOTE,
+        }

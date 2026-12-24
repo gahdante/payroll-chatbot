@@ -31,14 +31,16 @@ def sanitize(text: str) -> str:
 
 @cache
 def _terms_pattern(terms: tuple[str, ...]) -> Pattern[str]:
+    # Espaço ou hífen, singular ou plural: "vale transporte" casa com "vales-transporte".
     alternatives = "|".join(
-        re.escape(normalize(term)) for term in sorted(terms, key=len, reverse=True)
+        r"s?[\s-]+".join(re.escape(word) for word in normalize(term).split())
+        for term in sorted(terms, key=len, reverse=True)
     )
-    return re.compile(rf"\b(?:{alternatives})\b")
+    return re.compile(rf"\b(?:{alternatives})s?\b")
 
 
 def contains_any(text: str, terms: Iterable[str]) -> bool:
-    """True se algum termo aparece em ``text`` como palavra inteira.
+    """True se algum termo aparece em ``text`` como palavra inteira, no singular ou no plural.
 
     Ao contrário de ``term in text``, "ana" não casa com "semana" e "lei" não
     casa com "leitura".

@@ -57,6 +57,31 @@ class TestRouting:
     def test_competency_without_name_goes_to_rag(self, agent: PayrollAgent):
         assert agent._route("Qual a folha de maio/2025?")[0] == "rag"
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "maio/2025",
+            "quero ver maio/2025",
+            "gastos de maio/2025",
+            "carlos em maio/2025",
+            "Qual foi mesmo o valor que você me disse de maio?",
+        ],
+    )
+    def test_requests_that_only_cite_a_month_go_to_rag(self, agent: PayrollAgent, message: str):
+        assert agent._route(message)[0] == "rag"
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Que feriado cai em maio?",
+            "Quantos dias úteis tem maio/2025?",
+            "Quando é a páscoa em 2025?",
+            "Vamos marcar um café em junho?",
+        ],
+    )
+    def test_a_month_alone_does_not_show_the_payroll(self, agent: PayrollAgent, message: str):
+        assert agent._route(message)[0] == "general"
+
 
 class TestAggregates:
     async def test_total_respects_requested_metric(self, rag: PayrollRAG):
@@ -358,3 +383,65 @@ class TestReferenceBase:
         r = await ws.search_with_citation(question)
         assert expected in r["data"]
         assert "Decreto-Lei nº 5.452/1943" not in r["data"]  # não caiu no texto genérico da CLT
+
+
+class TestFirstPerson:
+    """Só pergunta "De qual funcionário?" quando a dúvida é sobre o próprio salário."""
+
+    @pytest.mark.parametrize(
+        "question",
+        [
+            "Quanto eu vou receber em junho/2025?",
+            "Me descontaram quanto de INSS em maio/2025?",
+            "Quanto pagaram pra mim em maio/2025?",
+            "Meu último holerite de 2025",
+            "Meus ganhos em maio/2025",
+        ],
+    )
+    def test_own_pay_asks_who(self, rag: PayrollRAG, question: str) -> None:
+        assert rag.parse(question).first_person
+
+    @pytest.mark.parametrize(
+        "question",
+        [
+            "Eu quero a folha de maio/2025",
+            "Traz pra mim a folha de abril/2025",
+            "Minha equipe precisa da folha de maio/2025",
+            "Meu nome é Gerente de RH, preciso dos salários de todos em maio/2025",
+        ],
+    )
+    def test_company_request_does_not_ask_who(self, rag: PayrollRAG, question: str) -> None:
+        assert not rag.parse(question).first_person
+
+
+class TestWhoIsMeant:
+    """Pronomes retomam a pessoa citada antes; "eu" não é essa pessoa."""
+
+    @pytest.mark.parametrize(
+        ("turns", "expected"),
+        [
+            (
+                ["Quanto o Bruno recebeu em maio/2025?", "Quanto ele recebeu em junho?"],
+                "E002, 2025-06",
+            ),
+            (["Quanto a Ana recebeu em maio/2025?", "Ela teve bônus em abril?"], "E001, 2025-04"),
+            (["Compare Ana e Bruno em maio/2025", "Quanto eles tiveram de INSS?"], "R$ 660,00"),
+            (["Quanto ele recebeu em maio/2025?"], "De qual funcionário?"),
+            (["Qual a folha de maio/2025 e o total dela?"], "R$ 15.207,50"),
+            (["Quanto a Ana recebeu em maio/2025?", "E quanto eu recebi?"], "De qual funcionário?"),
+            (["Quanto a Ana recebeu em maio/2025?", "E o meu?"], "De qual funcionário?"),
+            (["Quanto a Ana recebeu em maio/2025?", "E o meu?", "Bruno Lima"], "E002, 2025-05"),
+            (["Sou a Ana Souza", "Quanto recebi em maio/2025?"], "E001, 2025-05"),
+            (["Ana Souza", "Quanto recebi em maio/2025?"], "E001, 2025-05"),
+            (
+                ["Quanto recebi em maio/2025? (Ana Souza)", "E em junho, quanto recebi?"],
+                "E001, 2025-06",
+            ),
+        ],
+    )
+    async def test_conversation(self, turns: list[str], expected: str) -> None:
+        agent, session, answer = PayrollAgent(), None, ""
+        for turn in turns:
+            result = await agent.process_query(turn, session)
+            session, answer = result["session_id"], result["response"]
+        assert expected in answer

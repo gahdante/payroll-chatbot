@@ -88,6 +88,12 @@ class TestComparison:
         r = await rag.query("Compare o bônus da Ana e do Bruno em maio/2025")
         assert "nenhuma, o valor é igual" in r["data"]
 
+    async def test_joint_total(self, rag: PayrollRAG):
+        r = await rag.query("Total líquido da Ana e do Bruno em maio/2025")
+        assert "Total líquido de Ana Souza e Bruno Lima: R$ 15.207,50" in r["data"]
+        assert "média por pessoa: R$ 7.603,75" in r["data"]
+        assert "Diferença" not in r["data"]
+
     async def test_unknown_person_does_not_hide_the_other(self, rag: PayrollRAG):
         r = await rag.query("Compare a Ana e a Carla em maio/2025")
         assert r["success"] is True
@@ -111,6 +117,36 @@ class TestRanking:
         assert "Ana Souza e Bruno Lima tiveram o maior bônus" in r["data"]
         assert "R$ 1.200,00 cada" in r["data"]
 
+    @pytest.mark.parametrize(
+        ("question", "answer", "competencies"),
+        [
+            (
+                "Qual mês teve a maior folha?",
+                "Maio/2025 (2025-05) teve o maior total líquido em todo o período disponível",
+                ["2025-05"],
+            ),
+            ("Qual foi a menor folha de 2025?", "Fevereiro/2025 (2025-02) teve", ["2025-02"]),
+            ("Em qual mês pagamos mais bônus?", "de bônus em todo o período", ["2025-05"]),
+            ("Em que mês a Ana e o Bruno receberam mais?", "somando Ana Souza e", ["2025-05"]),
+        ],
+    )
+    async def test_best_month(
+        self, rag: PayrollRAG, question: str, answer: str, competencies: list[str]
+    ):
+        # Antes, a resposta comparava os funcionários, e não os meses.
+        r = await rag.query(question)
+        assert answer in r["data"]
+        assert r["evidence"]["competencies"] == competencies
+        assert r["evidence"]["employee_ids"] == ["E001", "E002"]
+
+    async def test_best_month_adds_everyone(self, rag: PayrollRAG):
+        r = await rag.query("Qual mês teve a maior folha?")
+        assert "somando todos os funcionários: R$ 15.207,50." in r["data"]
+
+    async def test_best_value_is_not_the_best_month(self, rag: PayrollRAG):
+        r = await rag.query("Qual foi o maior bônus e em que mês?")
+        assert "O maior bônus foi de R$ 1.200,00" in r["data"]
+
 
 class TestRefusals:
     """Sem saber de quem ou do que é a pergunta, não mostra o salário de ninguém."""
@@ -122,6 +158,9 @@ class TestRefusals:
             ("Qual o meu salário?", "De qual funcionário?"),
             ("Líquido de E999 em maio/2025", "Funcionário E999 não encontrado"),
             ("Quanto o Burno recebeu em maio/2025?", "Você quis dizer Bruno Lima?"),
+            ("salário de carlos em maio/2025", "Funcionário carlos não encontrado"),
+            ("carlos em maio/2025", 'pergunte, por exemplo, "folha de maio/2025"'),
+            ("líquido de ana santos em maio/2025", "Você quis dizer Ana Souza?"),
             ("Horas extras da Ana em maio/2025", "não registra horas extras"),
             ("Qual o CPF da Ana?", "não registra dados cadastrais"),
             ("Quanto a Ana recebeu em 13/2025?", "não é uma competência válida"),
@@ -193,14 +232,17 @@ class TestConversation:
             (["Quem recebeu mais em maio/2025?", "E em junho?"], "E001, 2025-06"),
             (["INSS da Ana em maio/2025", "E o total?"], "E001, 2025-01..06"),
             (["Qual o maior bônus do Bruno?", "E em junho?"], "E002, 2025-06"),
+            (["Qual mês teve a maior folha?", "E a menor?"], "Fevereiro/2025 (2025-02) teve o"),
+            (["Qual mês teve a maior folha?", "E de descontos?"], "Abril/2025 (2025-04) teve o"),
         ],
     )
     async def test_follow_up(self, agent: PayrollAgent, messages: list[str], citation: str):
         assert citation in await self._ask(agent, *messages)
 
-    async def test_unknown_person_in_follow_up(self, agent: PayrollAgent):
-        text = await self._ask(agent, "Quanto a Ana recebeu em maio/2025?", "E o Carlos?")
-        assert "Funcionário Carlos não encontrado" in text
+    @pytest.mark.parametrize("name", ["Carlos", "carlos"])
+    async def test_unknown_person_in_follow_up(self, agent: PayrollAgent, name: str):
+        text = await self._ask(agent, "Quanto a Ana recebeu em maio/2025?", f"E o {name}?")
+        assert f"Funcionário {name} não encontrado" in text
 
     async def test_missing_field_in_follow_up(self, agent: PayrollAgent):
         text = await self._ask(agent, "Quanto a Ana recebeu em maio/2025?", "E as horas extras?")

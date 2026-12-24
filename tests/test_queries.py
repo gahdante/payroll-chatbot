@@ -16,37 +16,49 @@ def rag(payroll_csv: str) -> PayrollRAG:
 
 
 class TestExtraction:
-    def test_employee_name(self, rag: PayrollRAG):
-        assert rag._extract_employee_name("Qual é o salário do Ana Souza?") == "Ana Souza"
-        assert rag._extract_employee_name("Quanto recebi? (Ana Souza)") == "Ana Souza"
-        assert rag._extract_employee_name("Bruno Lima recebeu quanto?") == "Bruno Lima"
-        assert rag._extract_employee_name("Bruno em jun/2025") == "Bruno Lima"
-        assert rag._extract_employee_name("Qual o salário médio?") is None
+    @pytest.mark.parametrize(
+        ("question", "employees"),
+        [
+            ("Qual é o salário do Ana Souza?", ["E001"]),
+            ("Quanto recebi? (Ana Souza)", ["E001"]),
+            ("Bruno Lima recebeu quanto?", ["E002"]),
+            ("Bruno em jun/2025", ["E002"]),
+            ("Qual o salário médio?", []),
+        ],
+    )
+    def test_employee_name(self, rag: PayrollRAG, question: str, employees: list[str]):
+        assert rag.parse(question).employees == employees
 
-    def test_competency(self, rag: PayrollRAG):
-        assert rag._extract_competency("Quanto recebi em maio/2025?") == "2025-05"
-        assert rag._extract_competency("Qual o salário em 2025-05?") == "2025-05"
-        assert rag._extract_competency("Bruno em jun/2025") == "2025-06"
-        assert rag._extract_competency("05/2025") == "2025-05"
-        assert rag._extract_competency("Qual o salário médio?") is None
+    @pytest.mark.parametrize(
+        ("question", "competencies"),
+        [
+            ("Quanto recebi em maio/2025?", ["2025-05"]),
+            ("Qual o salário em 2025-05?", ["2025-05"]),
+            ("Bruno em jun/2025", ["2025-06"]),
+            ("05/2025", ["2025-05"]),
+            ("Qual o salário médio?", []),
+            ("1º trimestre de 2025", ["2025-01", "2025-02", "2025-03"]),
+            ("primeiro trimestre de 2025", ["2025-01", "2025-02", "2025-03"]),
+            ("2º trimestre de 2025", ["2025-04", "2025-05", "2025-06"]),
+            ("1º semestre de 2025", [f"2025-{m:02d}" for m in range(1, 7)]),
+            ("salário de maio", ["2025-05"]),
+        ],
+    )
+    def test_competencies(self, rag: PayrollRAG, question: str, competencies: list[str]):
+        assert rag.parse(question).competencies == competencies
 
-    def test_period(self, rag: PayrollRAG):
-        assert rag._extract_period("1º trimestre de 2025") == ["2025-01", "2025-02", "2025-03"]
-        assert rag._extract_period("primeiro trimestre de 2025") == [
-            "2025-01",
-            "2025-02",
-            "2025-03",
-        ]
-        assert rag._extract_period("2º trimestre de 2025") == ["2025-04", "2025-05", "2025-06"]
-        assert rag._extract_period("1º semestre de 2025") == [f"2025-{m:02d}" for m in range(1, 7)]
-        assert rag._extract_period("salário de maio") is None
-
-    def test_metric(self, rag: PayrollRAG):
-        assert rag._detect_metric("desconto de INSS") == "inss"
-        assert rag._detect_metric("desconto de IRRF") == "irrf"
-        assert rag._detect_metric("maior bônus") == "bonus"
-        assert rag._detect_metric("quando foi pago") == "payment_date"
-        assert rag._detect_metric("quanto recebi líquido") == "net_pay"
+    @pytest.mark.parametrize(
+        ("question", "metric"),
+        [
+            ("desconto de INSS", "inss"),
+            ("desconto de IRRF", "irrf"),
+            ("maior bônus", "bonus"),
+            ("quando foi pago", "payment_date"),
+            ("quanto recebi líquido", "net_pay"),
+        ],
+    )
+    def test_metric(self, rag: PayrollRAG, question: str, metric: str):
+        assert rag.parse(question).metrics == [metric]
 
 
 class TestRagQueries:

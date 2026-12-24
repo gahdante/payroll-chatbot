@@ -1,12 +1,16 @@
 """Testes da API HTTP (app/main.py)."""
 
+import json
+import logging
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.core.agent import PayrollAgent
+from app.core.observability import _JsonFormatter, _TextFormatter
+from app.main import MAX_BODY_BYTES, app
 from app.utils.formatting import format_currency
 from app.utils.models import MAX_MESSAGE_LENGTH, MAX_SESSION_ID_LENGTH
 
@@ -104,7 +108,76 @@ class TestSessions:
         assert again.json()["error"] == "Sessão não encontrada"
 
 
+class TestLimits:
+    def test_too_many_messages(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("RATE_LIMIT_PER_MINUTE", "2")
+        with TestClient(app) as client:
+            for _ in range(2):
+                _chat(client, "Qual a folha de maio/2025?")
+            response = client.post("/chat", json={"message": "Qual a folha de maio/2025?"})
+            assert response.status_code == 429
+            _assert_error_format(response.json(), 429)
+            assert 1 <= int(response.headers["retry-after"]) <= 30
+            assert client.get("/health").status_code == 200  # só o chat é limitado
+
+    def test_huge_body_is_refused(self, client: TestClient):
+        response = client.post("/chat", json={"message": "a" * MAX_BODY_BYTES})
+        assert response.status_code == 413
+        _assert_error_format(response.json(), 413)
+
+    def test_body_without_length_is_refused(self, client: TestClient):
+        response = client.post("/chat", content=iter([b'{"message": "oi"}']))
+        assert response.status_code == 411
+
+
+class TestObservability:
+    def test_request_id(self, client: TestClient):
+        assert client.get("/").headers["x-request-id"]
+        given = client.get("/", headers={"X-Request-ID": "abc-123"})
+        assert given.headers["x-request-id"] == "abc-123"
+        forged = client.get("/", headers={"X-Request-ID": "x y\tz"})
+        assert forged.headers["x-request-id"] != "x y\tz"
+
+    def test_metrics(self, client: TestClient):
+        _chat(client, "Quanto a Ana recebeu em maio/2025?", "sessao-secreta")
+        client.post("/chat/sessao-secreta", json={"message": "E em junho?"})
+        client.get("/nao-existe")
+        text = client.get("/metrics").text
+        assert 'chatbot_answers_total{tool="rag"}' in text
+        assert 'path="/chat/{session_id}",status="200"' in text
+        assert 'path="desconhecida",status="404"' in text
+        assert "sessao-secreta" not in text
+
+    def test_json_logs(self):
+        fields = {"path": "/chat", "ms": 3.2}
+        record = logging.makeLogRecord({"msg": "linha 1\nlinha 2", "fields": fields})
+        entry = json.loads(_JsonFormatter().format(record))
+        assert entry["message"] == "linha 1\nlinha 2"
+        assert (entry["path"], entry["ms"], entry["request_id"]) == ("/chat", 3.2, "-")
+        # No formato de texto, um valor com quebra de linha não forja outro registro.
+        assert "\n" not in _TextFormatter().format(record)
+
+    def test_logs_have_no_personal_data(self, client: TestClient, caplog: pytest.LogCaptureFixture):
+        with caplog.at_level("DEBUG"):
+            _chat(client, "Quanto a Ana recebeu em maio/2025?")
+        logged = " ".join(record.getMessage() for record in caplog.records)
+        assert "Requisição atendida" in logged
+        assert "Ana" not in logged and "8.418" not in logged
+
+
 class TestErrors:
+    def test_unexpected_failure(self, client: TestClient, monkeypatch: pytest.MonkeyPatch):
+        def broken(_self: PayrollAgent) -> None:
+            raise RuntimeError("detalhe interno")
+
+        monkeypatch.setattr(PayrollAgent, "get_session_stats", broken)
+        response = client.get("/sessions/stats", headers={"Origin": "http://localhost:3000"})
+        _assert_error_format(response.json(), 500)
+        assert "detalhe interno" not in response.text
+        # Sem estes cabeçalhos, o navegador esconderia o erro do frontend.
+        assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
+        assert response.headers["x-request-id"]
+
     def test_message_too_long(self, client: TestClient):
         response = client.post("/chat", json={"message": "a" * (MAX_MESSAGE_LENGTH + 1)})
         assert response.status_code == 422

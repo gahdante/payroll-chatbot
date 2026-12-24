@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path
 from re import Pattern
 from typing import Any, NamedTuple
@@ -47,6 +48,10 @@ _FULL_MONTH_RE = re.compile(rf"\b({'|'.join(_MONTH_NAMES)})\b")
 # Abreviação ("jun/2025", "jun 2025"): exige o ano junto, porque "dez", "set",
 # "mar" e "out" também são palavras comuns.
 _ABBR_MONTH_RE = re.compile(rf"\b({'|'.join(_MONTH_ABBR)})\.?\s*(?:/|-|de\s+)?\s*(20\d{{2}})\b")
+# Ano logo depois de um nome de mês: "maio/2025", "maio de 2025", "maio 2025".
+_MONTH_YEAR_RE = re.compile(r"\s*(?:/|-|de\s+)?\s*(20\d{2})\b")
+# Entre dois meses, indica intervalo ("janeiro a março", "jan/2025 - mar/2025").
+_RANGE_LINK_RE = re.compile(r"\b(?:a|ate)\b|-")
 _YEAR_RE = re.compile(r"\b(20\d{2})\b")
 _ORDINALS = {
     "primeiro": 1,
@@ -162,6 +167,49 @@ _RECORD_FIELDS: dict[str, list[tuple[str, str]]] = {
 }
 
 
+def _words(*term_groups: tuple[str, ...]) -> set[str]:
+    return {word for terms in term_groups for term in terms for word in normalize(term).split()}
+
+
+# Vocabulário da folha: palavras que nunca são nome de funcionário e que, sozinhas,
+# não fazem uma pergunta completa.
+_PAYROLL_WORDS = (
+    _words(_AGGREGATE_TERMS, _MAX_TERMS, _MIN_TERMS, *(terms for _, terms in _METRIC_TERMS))
+    | set(_MONTH_NAMES)
+    | set(_MONTH_ABBR)
+    | {"trimestre", "semestre", "ultimo", "ultima", "recente", "mes", "meses", "ano", "anos"}
+)
+# Palavras que aparecem com inicial maiúscula (ou depois de "a/o/do/da") sem serem
+# nome de gente. Comparadas já normalizadas.
+_NOT_A_NAME = _PAYROLL_WORDS | {
+    "folha", "empresa", "pagamento", "valor", "valores", "competencia", "periodo",
+    "funcionario", "funcionarios", "pessoa", "pessoal", "equipe", "setor", "time",
+    "selic", "copom", "brasil", "governo", "receita", "federal", "banco", "central",
+    "lei", "clt", "fgts", "ferias", "rescisao", "aviso", "previdencia", "aliquota", "teto",
+    "primeiro", "segundo", "terceiro", "quarto", "proximo", "proxima", "passado", "passada",
+    "atual", "hoje", "ontem", "amanha", "semana", "quinzena",
+    "que", "quem", "quanto", "cada", "todos", "todas", "mundo", "ele", "ela", "eles", "elas",
+    "voce", "obrigado", "obrigada", "ola", "oi", "bom", "boa", "dia", "tarde", "noite",
+    "sim", "nao", "ok", "tudo", "bem", "reais",
+}  # fmt: skip
+# Palavras de ligação que um fragmento ("E em junho?", "O INSS?") pode ter e
+# continuar sendo fragmento.
+_FRAGMENT_WORDS = _PAYROLL_WORDS | {
+    "e", "a", "o", "as", "os", "de", "da", "do", "das", "dos", "em", "no", "na", "nos", "nas",
+    "um", "uma", "para", "pra", "por", "com", "que", "qual", "quais", "quanto", "quanta",
+    "como", "foi", "era", "entao", "agora", "tambem", "ai", "dele", "dela", "desse", "dessa",
+    "esse", "essa", "isso", "ja", "so", "me", "mostra", "mostre", "diga", "diz", "traga",
+    "traz", "favor", "mesmo", "mesma",
+}  # fmt: skip
+# "Carla", "João Inexistente", "Ana de Souza": palavras com inicial maiúscula em sequência.
+_CAPITALIZED_RUN_RE = re.compile(r"[A-ZÀ-Ý][a-zà-ÿ]+(?:\s+(?:d[aeo]s?\s+)?[A-ZÀ-Ý][a-zà-ÿ]+)*")
+# "a carla recebeu", "do pedro em maio": alguém citado em minúsculas (texto normalizado).
+_LOWER_PERSON_RE = re.compile(
+    r"\b(?:a|o|d[ao])\s+([a-z]{3,})\s+(?:recebeu|recebe|ganhou|ganha|teve|tem|em|no|na)\b"
+)
+_NUMBER_RE = re.compile(r"\d+o?")  # "2025", "05", "1o" (de "1º")
+
+
 class PeriodError(ValueError):
     """Período pedido é ambíguo ou inválido (ex.: "trimestre" sem dizer qual)."""
 
@@ -171,20 +219,25 @@ class QueryParams:
     """O que foi entendido de uma pergunta sobre a folha."""
 
     name: str | None = None
-    candidates: list[str] = field(default_factory=list)  # mais de um funcionário casou
+    names: list[str] = field(default_factory=list)  # vários funcionários, de propósito
+    candidates: list[str] = field(default_factory=list)  # vários casaram: ambíguo
+    unknown_name: str | None = None  # parece nome de pessoa, mas não está na folha
     competency: str | None = None  # "2025-05"
     year_inferred: bool = False  # competência veio sem ano ("em junho")
-    period: list[str] | None = None  # competências de um trimestre/semestre/ano
+    period: list[str] | None = None  # competências de um trimestre/semestre/ano/intervalo
     period_error: str | None = None
     metric: str | None = None  # chave de _METRIC_TERMS; None = não citada
     extreme: str | None = None  # "max" | "min"
     aggregate: bool = False
 
+    def has_subject(self) -> bool:
+        """True se a pergunta diz de quem fala (mesmo que seja alguém desconhecido)."""
+        return bool(self.name or self.names or self.candidates or self.unknown_name)
+
     def has_signal(self) -> bool:
         """True se a pergunta traz algo que a folha sabe responder."""
         return bool(
-            self.name
-            or self.candidates
+            self.has_subject()
             or self.competency
             or self.period
             or self.period_error
@@ -204,11 +257,16 @@ class QueryParams:
                 reference = prev.competency or (prev.period[0] if prev.period else None)
                 if reference:
                     competency = f"{reference[:4]}{self.competency[4:]}"
+        elif self.aggregate and not prev.period:
+            # "E o total?" depois de um mês: soma todo o período, em vez de repetir o mês.
+            competency, period = None, None
         else:
             competency, period = prev.competency, prev.period
         return QueryParams(
-            name=self.name or (None if self.candidates else prev.name),
+            name=self.name or (None if self.has_subject() else prev.name),
+            names=list(self.names) or ([] if self.has_subject() else list(prev.names)),
             candidates=list(self.candidates),
+            unknown_name=self.unknown_name,
             competency=competency,
             period=period,
             period_error=self.period_error,
@@ -232,6 +290,7 @@ class PayrollRAG:
         self.df = pd.DataFrame()
         self._full_names: list[tuple[Pattern[str], str]] = []
         self._name_tokens: list[tuple[Pattern[str], set[str]]] = []
+        self._name_words: set[str] = set()  # toda palavra de todo nome, normalizada
         self.ensure_loaded()
 
     # ----------------------------------------------------------------- loading
@@ -255,13 +314,16 @@ class PayrollRAG:
     def _build_name_lookup(self) -> None:
         full_names: list[tuple[Pattern[str], str]] = []
         tokens: dict[str, set[str]] = {}
+        words: set[str] = set()
         for full in sorted(self.df["name"].dropna().astype(str).unique()):
             key = normalize(full).strip()
             full_names.append((re.compile(rf"\b{re.escape(key)}\b"), full))
+            words.update(key.split())
             for token in key.split():
                 if len(token) >= 3 and token not in _NAME_STOPWORDS:
                     tokens.setdefault(token, set()).add(full)
         self._full_names = full_names
+        self._name_words = words
         self._name_tokens = [
             (re.compile(rf"\b{re.escape(token)}\b"), names) for token, names in tokens.items()
         ]
@@ -278,43 +340,113 @@ class PayrollRAG:
         return None if comps.empty else str(comps.max())
 
     # -------------------------------------------------------------- extraction
-    def _match_employees(self, query: str) -> list[str]:
-        """Funcionários citados na pergunta (mais de um = ambíguo)."""
+    def _match_employees(self, query: str) -> tuple[list[str], bool]:
+        """Funcionários citados na pergunta e se a citação é ambígua.
+
+        "Ana e Bruno" cita dois de propósito (não ambíguo); "Ana" com duas Anas
+        na folha é ambíguo.
+        """
         q = normalize(query)
         full_hits = {full for pattern, full in self._full_names if pattern.search(q)}
         if full_hits:
-            return sorted(full_hits)
+            return sorted(full_hits), False
         hits = [names for pattern, names in self._name_tokens if pattern.search(q)]
         if not hits:
-            return []
+            return [], False
         # "Ana Maria" com duas Anas: a interseção desempata.
         common = hits[0].intersection(*hits[1:])
-        return sorted(common or hits[0].union(*hits[1:]))
+        if common:
+            return sorted(common), len(common) > 1
+        everyone = sorted(hits[0].union(*hits[1:]))
+        return everyone, any(len(names) > 1 for names in hits)
 
     def _extract_employee_name(self, query: str) -> str | None:
-        matches = self._match_employees(query)
-        return matches[0] if len(matches) == 1 else None
+        matches, ambiguous = self._match_employees(query)
+        return matches[0] if len(matches) == 1 and not ambiguous else None
+
+    def _unknown_person(self, query: str) -> str | None:
+        """Alguém citado como pessoa que não está na folha ("Carla", "João Inexistente").
+
+        Só vale a pena chamar quando nenhum funcionário casou com a pergunta.
+        """
+        for m in _CAPITALIZED_RUN_RE.finditer(query):
+            before = query[: m.start()].rstrip()
+            if not before or before[-1] in ".!?":  # início de frase: "Quanto", "Qual"...
+                continue
+            first = normalize(m.group().split()[0])
+            if first not in _NOT_A_NAME and first not in self._name_words:
+                return m.group()
+        for m in _LOWER_PERSON_RE.finditer(normalize(query)):
+            word = m.group(1)
+            if word not in _NOT_A_NAME and word not in self._name_words:
+                return word.capitalize()
+        return None
+
+    def is_fragment(self, query: str) -> bool:
+        """True se a mensagem só tem pedaços de consulta ("Em junho?", "O INSS?", "Bruno?").
+
+        Um fragmento não se sustenta sozinho e completa a pergunta anterior.
+        "Folha de junho/2025" tem o substantivo "folha" e é uma pergunta inteira.
+        """
+        words = re.findall(r"[a-z0-9]+", normalize(query))
+        skip = _FRAGMENT_WORDS | self._name_words
+        unknown = self._unknown_person(query)
+        if unknown:
+            skip = skip | set(normalize(unknown).split())
+        return bool(words) and all(w in skip or _NUMBER_RE.fullmatch(w) for w in words)
+
+    def _month_mentions(self, q: str) -> list[tuple[int, int, int | None, int]]:
+        """Meses citados no texto normalizado: (início, fim, ano ou None, mês), em ordem."""
+        found: list[tuple[int, int, int | None, int]] = []
+
+        def add(m: re.Match[str], year: int | None, month: int) -> None:
+            overlaps = any(start < m.end() and m.start() < end for start, end, _, _ in found)
+            if 1 <= month <= 12 and not overlaps:
+                found.append((m.start(), m.end(), year, month))
+
+        for m in re.finditer(r"\b(20\d{2})-(\d{2})\b", q):
+            add(m, int(m.group(1)), int(m.group(2)))
+        for m in re.finditer(r"\b(\d{1,2})/(20\d{2})\b", q):
+            add(m, int(m.group(2)), int(m.group(1)))
+        for m in _ABBR_MONTH_RE.finditer(q):
+            add(m, int(m.group(2)), _MONTH_ABBR[m.group(1)])
+        for m in _FULL_MONTH_RE.finditer(q):
+            year = _MONTH_YEAR_RE.match(q, m.end())
+            add(m, int(year.group(1)) if year else None, _MONTH_NAMES[m.group(1)])
+        return sorted(found)
+
+    def _extract_competencies(self, query: str) -> tuple[list[str], bool]:
+        """Competências citadas e se o ano foi inferido (mês sem ano).
+
+        Uma só ("maio/2025"), uma lista ("maio e junho de 2025") ou um intervalo
+        ("de janeiro a março", "entre jan/2025 e mar/2025"), expandido mês a mês.
+        Meses sem ano usam o ano citado em outro ponto da pergunta ou o mais
+        recente dos dados.
+        """
+        q = normalize(query)
+        mentions = self._month_mentions(q)
+        if not mentions:
+            return [], False
+        explicit = [year for _, _, year, _ in mentions if year]
+        anywhere = _YEAR_RE.search(q)
+        fallback = explicit[0] if explicit else (int(anywhere.group(1)) if anywhere else None)
+        inferred = fallback is None
+        fallback = fallback or self._default_year()
+        months = [(year or fallback, month) for _, _, year, month in mentions]
+
+        if len(months) > 1:
+            first_start, first_end = mentions[0][0], mentions[0][1]
+            between = q[first_end : mentions[-1][0]]
+            if _RANGE_LINK_RE.search(between) or re.search(r"\bentre\b", q[:first_start]):
+                start, end = sorted((months[0], months[-1]))
+                index = range(start[0] * 12 + start[1] - 1, end[0] * 12 + end[1])
+                months = [(i // 12, i % 12 + 1) for i in index]
+        return sorted({f"{year}-{month:02d}" for year, month in months}), inferred
 
     def _parse_competency(self, query: str) -> tuple[str | None, bool]:
-        """Competência citada e se o ano foi inferido (mês sem ano)."""
-        q = normalize(query)
-        m = re.search(r"\b(20\d{2})-(\d{2})\b", q)
-        if m and 1 <= int(m.group(2)) <= 12:
-            return f"{m.group(1)}-{m.group(2)}", False
-        m = re.search(r"\b(\d{1,2})/(20\d{2})\b", q)
-        if m and 1 <= int(m.group(1)) <= 12:
-            return f"{m.group(2)}-{int(m.group(1)):02d}", False
-        m = _ABBR_MONTH_RE.search(q)
-        if m:
-            return f"{m.group(2)}-{_MONTH_ABBR[m.group(1)]:02d}", False
-        m = _FULL_MONTH_RE.search(q)
-        if m:
-            month = _MONTH_NAMES[m.group(1)]
-            year = _YEAR_RE.search(q)
-            if year:
-                return f"{year.group(1)}-{month:02d}", False
-            return f"{self._default_year()}-{month:02d}", True
-        return None, False
+        """Competência única citada e se o ano foi inferido (mês sem ano)."""
+        comps, inferred = self._extract_competencies(query)
+        return (comps[0], inferred) if len(comps) == 1 else (None, False)
 
     def _extract_competency(self, query: str) -> str | None:
         return self._parse_competency(query)[0]
@@ -369,20 +501,28 @@ class PayrollRAG:
         q = normalize(query)
         params = QueryParams()
 
-        matches = self._match_employees(query)
-        if len(matches) == 1:
+        matches, ambiguous = self._match_employees(query)
+        if ambiguous:
+            params.candidates = matches
+        elif len(matches) == 1:
             params.name = matches[0]
         elif matches:
-            params.candidates = matches
+            params.names = matches
+        else:
+            params.unknown_name = self._unknown_person(query)
 
         try:
             params.period = self._extract_period(query)
         except PeriodError as exc:
             params.period_error = str(exc)
         if not params.period and not params.period_error:
-            params.competency, params.year_inferred = self._parse_competency(query)
+            comps, inferred = self._extract_competencies(query)
             year = _YEAR_RE.search(q)
-            if not params.competency and year:  # "em 2025" = o ano inteiro
+            if len(comps) > 1:
+                params.period = comps
+            elif comps:
+                params.competency, params.year_inferred = comps[0], inferred
+            elif year:  # "em 2025" = o ano inteiro
                 params.period = [f"{year.group(1)}-{m:02d}" for m in range(1, 13)]
 
         params.metric = self._detect_metric(query)
@@ -414,7 +554,10 @@ class PayrollRAG:
             label = _NAMED_PERIODS.get(month_set)
             if label:
                 return f"{label} de {year}"
-        return f"{format_competency(months[0])} a {format_competency(months[-1])}"
+        index = [int(m[:4]) * 12 + int(m[5:7]) for m in months]
+        if all(b - a == 1 for a, b in pairwise(index)):
+            return f"{format_competency(months[0])} a {format_competency(months[-1])}"
+        return _join_pt([format_competency(m) for m in months])  # "Janeiro/2025 e Março/2025"
 
     # ------------------------------------------------------------------ output
     def _build_evidence(self, rows: pd.DataFrame, query_type: str) -> dict[str, Any]:
@@ -433,9 +576,14 @@ class PayrollRAG:
                     "deductions_inss": float(r["deductions_inss"]),
                     "deductions_irrf": float(r["deductions_irrf"]),
                     "other_deductions": float(r["other_deductions"]),
+                    "total_deductions": float(r["total_deductions"]),
                     "net_pay": float(r["net_pay"]),
                 }
             )
+        return self._evidence(sources, query_type)
+
+    @staticmethod
+    def _evidence(sources: list[dict[str, Any]], query_type: str) -> dict[str, Any]:
         return {
             "sources": sources,
             "employee_ids": sorted({s["employee_id"] for s in sources}),
@@ -443,6 +591,14 @@ class PayrollRAG:
             "total_records": len(sources),
             "query_type": query_type,
         }
+
+    def _row_value(self, r: pd.Series[Any], metric: str | None) -> str:
+        """"líquido R$ 1.000,00" ou, se a pergunta foi sobre a data, "pago em dd/mm/aaaa, ..."."""
+        m = self._metric(metric)
+        text = f"{m.short} {format_currency(r[m.column])}"
+        if metric == "payment_date":
+            return f"pago em {format_date(str(r['payment_date']))}, {text}"
+        return text
 
     @staticmethod
     def _fail(message: str) -> dict[str, Any]:
@@ -479,13 +635,23 @@ class PayrollRAG:
             return self._fail("Erro ao consultar a folha de pagamento.")
 
     def _answer(self, p: QueryParams) -> dict[str, Any]:
+        if len(p.names) == 1:
+            p = replace(p, name=p.names[0], names=[])
         if p.candidates:
             return self._fail(
                 f"Encontrei mais de um funcionário na consulta: {_join_pt(p.candidates)}. "
                 "Qual deles?"
             )
+        if p.unknown_name and not (p.name or p.names):
+            # Sem isto, "Quanto a Carla recebeu em maio?" listava a folha inteira do mês.
+            return self._fail(
+                f"Funcionário {p.unknown_name} não encontrado na folha de pagamento. "
+                "Confira a grafia do nome."
+            )
         if p.period_error:
             return self._fail(p.period_error)
+        if len(p.names) > 1:
+            return self._answer_comparison(p)
         if p.extreme:
             scope = p.period or ([p.competency] if p.competency else None)
             return self._answer_extreme(p.name, scope, p.metric, is_max=p.extreme == "max")
@@ -531,14 +697,46 @@ class PayrollRAG:
             rows = rows[rows["competency"].isin(period)]
         if rows.empty:
             return self._fail(f"Nenhum registro encontrado para {name} em {label}.")
-        comps = sorted(rows["competency"].tolist())
-        data = (
-            f"{name} — {label}:\n"
-            f"• {m.total}: {format_currency(rows[m.column].sum())}\n"
-            f"• Média mensal: {format_currency(rows[m.column].mean())}\n"
-            f"• Meses considerados: {len(comps)} ({', '.join(comps)})"
-        )
-        return self._ok(data, rows, "employee_aggregate")
+        rows = rows.sort_values("competency")
+        lines = [f"{name} — {label}:"]
+        for _, r in rows.iterrows():
+            lines.append(f"• {format_competency(str(r['competency']))}: {self._row_value(r, metric)}")
+        lines += [
+            f"• {m.total}: {format_currency(rows[m.column].sum())}",
+            f"• Média mensal: {format_currency(rows[m.column].mean())}",
+            f"• Meses considerados: {len(rows)}",
+        ]
+        return self._ok("\n".join(lines), rows, "employee_aggregate")
+
+    def _answer_comparison(self, p: QueryParams) -> dict[str, Any]:
+        """"Compare Ana e Bruno em maio": uma seção por funcionário e a diferença."""
+        answers = [self._answer(replace(p, name=name, names=[])) for name in p.names]
+        sections = [a["data"] for a in answers]
+        evidences = [a["evidence"] for a in answers if a.get("evidence")]
+        if not evidences:
+            return self._fail("\n\n".join(sections))
+
+        m = self._metric(p.metric)
+        values: dict[str, float] = {}
+        for name, a in zip(p.names, answers, strict=True):
+            ev = a.get("evidence")
+            if ev and ev["query_type"] in ("single_record", "employee_aggregate"):
+                values[name] = sum(s[m.column] for s in ev["sources"])
+        if len(values) == 2 and p.metric != "payment_date":
+            (n1, v1), (n2, v2) = values.items()
+            if v1 == v2:
+                sections.append(f"Diferença de {m.short}: nenhuma, o valor é igual para os dois.")
+            else:
+                higher = n1 if v1 > v2 else n2
+                sections.append(
+                    f"Diferença de {m.short}: {format_currency(abs(v1 - v2))} a mais para {higher}."
+                )
+        sources = [s for ev in evidences for s in ev["sources"]]
+        return {
+            "success": True,
+            "data": "\n\n".join(sections),
+            "evidence": self._evidence(sources, "comparison"),
+        }
 
     def _answer_global_aggregate(
         self, period: list[str] | None, metric: str | None
@@ -565,10 +763,7 @@ class PayrollRAG:
             return self._fail(f"Nenhum registro encontrado para {name}.")
         lines = [f"Registros de {name}:"]
         for _, r in rows.iterrows():
-            lines.append(
-                f"• {format_competency(str(r['competency']))}: "
-                f"{m.short} {format_currency(r[m.column])}"
-            )
+            lines.append(f"• {format_competency(str(r['competency']))}: {self._row_value(r, metric)}")
         return self._ok("\n".join(lines), rows, "employee_listing")
 
     def _answer_extreme(
@@ -612,6 +807,6 @@ class PayrollRAG:
             )
         lines = [f"Folha de {format_competency(competency)}:"]
         for _, r in rows.iterrows():
-            lines.append(f"• {r['name']}: {m.short} {format_currency(r[m.column])}")
+            lines.append(f"• {r['name']}: {self._row_value(r, metric)}")
         lines.append(f"• Total ({m.short}): {format_currency(rows[m.column].sum())}")
         return self._ok("\n".join(lines), rows, "competency")

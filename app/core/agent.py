@@ -60,7 +60,6 @@ _PAYROLL_TERMS = (
 )
 # "E em junho?", "Agora o INSS", "Também do Bruno?"
 _FOLLOW_UP_START = re.compile(r"^\W*(?:e|agora|tambem|entao)\b")
-_FOLLOW_UP_MAX_WORDS = 4
 
 _CONTEXT_KEY = "payroll_params"
 
@@ -80,11 +79,13 @@ class PayrollAgent:
         self.web_search = WebSearch()
         self.memory = ConversationMemory()
 
-    @staticmethod
-    def _looks_like_follow_up(message: str) -> bool:
-        return bool(_FOLLOW_UP_START.match(normalize(message))) or (
-            len(message.split()) <= _FOLLOW_UP_MAX_WORDS
-        )
+    def _looks_like_follow_up(self, message: str) -> bool:
+        """Começa com "E/Agora/Também..." ou é só um fragmento ("Em junho?", "O INSS?").
+
+        Contar palavras não serve: "Folha de junho/2025" é curta e é uma pergunta
+        inteira, que não deve herdar o funcionário do turno anterior.
+        """
+        return bool(_FOLLOW_UP_START.match(normalize(message))) or self.rag.is_fragment(message)
 
     def _route(self, message: str, has_payroll_context: bool = False) -> tuple[str, bool]:
         """Ferramenta que atende a mensagem e se ela continua a consulta anterior."""
@@ -98,7 +99,7 @@ class PayrollAgent:
             and self._looks_like_follow_up(message)
         ):
             return "rag", True
-        if params.name or params.candidates:
+        if params.name or params.names or params.candidates:
             return "rag", False
         if web:
             return "web", False
